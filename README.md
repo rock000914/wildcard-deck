@@ -16,6 +16,12 @@ Wildcard Deck keeps a growing collection of `.txt` wildcard files organized, sea
 
 > Primarily developed and tested on Windows.
 
+## Sample
+
+![Wildcard Deck sample](docs/images/sample.svg)
+
+*AI-generated mockup image for illustration purposes — not an actual screenshot. Thumbnails are replaced with sample artwork.*
+
 ## Features
 
 ### Library & Search
