@@ -1,6 +1,6 @@
 # Wildcard Deck
 
-**Language:** [English](README.md) | 日本語
+🌐 [English](README.md) · **日本語** · [简体中文](README.zh-CN.md) · [한국어](README.ko.md)
 
 **カテゴリー：** Wildcard Desktop Manager
 **機能：** ワイルドカードの作成・編集・整理・検索

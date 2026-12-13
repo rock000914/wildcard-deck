@@ -1,6 +1,6 @@
 # Wildcard Deck
 
-**Language:** English | [日本語](README.ja.md)
+🌐 **English** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [한국어](README.ko.md)
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/UI-PySide6-41CD52)
