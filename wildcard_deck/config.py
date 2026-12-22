@@ -47,6 +47,7 @@ class SettingsStore:
                 "last_folder",
                 "sort_mode",
                 "thumbnail_size",
+                "hide_lost_cards",
             ):
                 data.pop(key, None)
             json.dump(data, handle, ensure_ascii=False, indent=2)
@@ -80,6 +81,7 @@ class UIStateStore:
             "sort_key": settings.sort_key,
             "sort_order": settings.sort_order,
             "thumbnail_size": settings.thumbnail_size,
+            "hide_lost_cards": settings.hide_lost_cards,
             "lora_sort_mode": settings.lora_sort_mode,
         }
         with self.path.open("w", encoding="utf-8") as handle:

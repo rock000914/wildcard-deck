@@ -72,7 +72,7 @@ from . import theme
 from . import i18n
 from .models import AppSettings, WildcardEntry
 from .repository import CONFLICT_POLICIES, OperationCancelledError, WildcardRepository, ensure_thumbnail_destination, next_gallery_slot, sidecar_metadata_path, strip_lora_tags, parse_prompt_tags, extract_lora_names, _safe_resolve_path
-from .thumbnail_model import ThumbnailListModel, ThumbnailItemDelegate, ThumbnailCardDelegate, CARD_TITLE_HEIGHT, CARD_FRAME_PADDING, lora_name_key, thumbnail_paths_equal
+from .thumbnail_model import ThumbnailListModel, ThumbnailItemDelegate, ThumbnailCardDelegate, CARD_TITLE_HEIGHT, CARD_FRAME_PADDING, lora_name_key, thumbnail_paths_equal, entry_lost_loras
 from .thumbnail_workers import ThumbnailLoadSignals, ThumbnailLoadTask, EntryContentLoadSignals, EntryContentLoadTask, PreviewLoadSignals, PreviewLoadTask, cover_crop
 from .tag_editor import FlowLayout, TagChip, TagEditorWidget
 from .new_wildcard_dialog import NewWildcardDialog, PREVIEW_THUMB_SUBDIR
@@ -248,12 +248,14 @@ class RandomGenerationDialog(QDialog):
         parent=None,
         *,
         preset_prompt_text: str = "",
+        lora_weight_names: set[str] | None = None,
     ):
         super().__init__(parent)
         self.settings = settings
         self.repo = repo
         self.api = api
         self.preset_prompt_text = preset_prompt_text.strip()
+        self.lora_weight_names = lora_weight_names
         self.setWindowTitle("ランダム生成")
         # 外観は app.setStyleSheet(theme.app_style()) の基底に任せる。
         # ここで QDialog/QPushButton の一括指定を残すと、基底の部品スタイル
@@ -290,6 +292,10 @@ class RandomGenerationDialog(QDialog):
         overview.setWordWrap(True)
         overview.setStyleSheet(f"QLabel {{ {theme.note()} background: transparent; padding: 2px 4px; }}")
         content_layout.addWidget(overview)
+        lost_notice = QLabel("LOSTカードは抽選から除外されます" if lora_weight_names is not None else "LoRAフォルダ未設定のためLOST除外できません")
+        lost_notice.setWordWrap(True)
+        lost_notice.setStyleSheet(f"QLabel {{ {theme.note()} background: transparent; padding: 2px 4px; }}")
+        content_layout.addWidget(lost_notice)
 
         source_box = QGroupBox("抽選元")
         source_layout = QGridLayout(source_box)
@@ -533,6 +539,7 @@ class RandomGenerationDialog(QDialog):
             seed=_pi(self.random_seed.text(), self.settings.random_seed),
             checkpoint_name=self.random_checkpoint_name.currentText().strip(),
             adetailer_enabled=self.random_adetailer_enabled.isChecked(),
+            lora_weight_names=self.lora_weight_names,
         )
         self.generate_button.setEnabled(False)
         self.status_label.setText("生成中...")
@@ -840,6 +847,8 @@ class MainWindow(QMainWindow):
         self._thumbnail_batch_queue: list[WildcardEntry] = []
         self._thumbnail_batch_total: int = 0
         self._thumbnail_batch_use_random: bool = False
+        self._thumbnail_batch_weight_names: set[str] | None = None
+        self._thumbnail_batch_api = ThumbnailApiClient()
         self._thumbnail_batch_cancelled: bool = False
 
         self._fs_watcher = QFileSystemWatcher(self)
@@ -1496,6 +1505,10 @@ class MainWindow(QMainWindow):
         self.action_toggle_left_panel = add_action("左パネルを表示/非表示", self.toggle_left_panel, "Ctrl+1")
         self.action_toggle_right_panel = add_action("右パネルを表示/非表示", self.toggle_right_panel, "Ctrl+2")
         self.action_toggle_folder_tree = add_action("フォルダツリーを表示/非表示", self._toggle_folder_tree_visibility, "Ctrl+3")
+        self.action_hide_lost_cards = add_action("LOSTカードを非表示", None, "Ctrl+4")
+        self.action_hide_lost_cards.setCheckable(True)
+        self.action_hide_lost_cards.setChecked(bool(self.settings.hide_lost_cards))
+        self.action_hide_lost_cards.triggered.connect(self._toggle_hide_lost_cards)
 
         # Sort actions (used in Sort menu with QActionGroup)
         self.action_sort_key_name = add_action("ファイル名", lambda: self._set_sort_key("name"))
@@ -1567,6 +1580,8 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.action_toggle_left_panel)
         view_menu.addAction(self.action_toggle_right_panel)
         view_menu.addAction(self.action_toggle_folder_tree)
+        view_menu.addSeparator()
+        view_menu.addAction(self.action_hide_lost_cards)
 
         sort_menu = menubar.addMenu("並び替え(S)")
         sort_menu.addAction(self.action_sort_key_name)
@@ -1632,6 +1647,7 @@ class MainWindow(QMainWindow):
         Ctrl+1 - 左パネルを表示/非表示<br>
         Ctrl+2 - 右パネルを表示/非表示<br>
         Ctrl+3 - フォルダツリーを表示/非表示<br><br>
+        Ctrl+4 - LOSTカードを非表示<br><br>
         <b>ツール</b><br>
         Ctrl+G - サムネイルを生成<br>
         Ctrl+R - ランダム生成<br><br>
@@ -1646,6 +1662,32 @@ class MainWindow(QMainWindow):
 
     def _toggle_folder_tree_visibility(self) -> None:
         self.folder_tree.setVisible(not self.folder_tree.isVisible())
+
+    def _toggle_hide_lost_cards(self, checked: bool) -> None:
+        if checked and self.current_entry is not None and not self._confirm_discard_or_save_if_needed():
+            with QSignalBlocker(self.action_hide_lost_cards):
+                self.action_hide_lost_cards.setChecked(False)
+            return
+        self.settings.hide_lost_cards = bool(checked)
+        self._refresh_folder_counts_in_place()
+        self.schedule_apply_filters()
+        if checked:
+            if self._lora_base_scan_running:
+                self.show_toast(i18n.tr("LOSTカードの非表示を有効にしました（件数未確定）"))
+            else:
+                count = sum(bool(entry_lost_loras(e.lora_names, self._lost_lora_names)) for e in self.entries)
+                self.show_toast(i18n.tr("LOSTカード{count}件を非表示にしました").format(count=count))
+        else:
+            self.show_toast(i18n.tr("LOSTカードを表示に戻しました"))
+
+    def _refresh_folder_counts_in_place(self) -> None:
+        self._folder_counts = self._build_folder_counts()
+        def visit(item: QTreeWidgetItem) -> None:
+            self._set_folder_item_count(item)
+            for index in range(item.childCount()):
+                visit(item.child(index))
+        for index in range(self.folder_tree.topLevelItemCount()):
+            visit(self.folder_tree.topLevelItem(index))
 
     def _switch_to_folder_tab(self) -> None:
         # isVisible() だとウィンドウ表示前は常にFalseで「閉じる」が効かない。
@@ -2123,6 +2165,9 @@ class MainWindow(QMainWindow):
             self._show_error("設定保存エラー", str(exc))
 
     def open_random_generation(self, wildcard_entry: WildcardEntry | None = None) -> None:
+        roots = [root for root in self._lora_search_roots() if root.is_dir()]
+        weight_index = self._refresh_lora_weight_index()
+        weight_names = set(weight_index) if roots else None
         preset_prompt_text = ""
         if wildcard_entry is not None:
             preset_prompt_text = wildcard_entry.first_line.strip()
@@ -2134,7 +2179,9 @@ class MainWindow(QMainWindow):
                 except Exception:
                     preset_prompt_text = ""
 
-        dialog = RandomGenerationDialog(self.settings, self.repo, self.api, self, preset_prompt_text=preset_prompt_text)
+        dialog = RandomGenerationDialog(self.settings, self.repo, self.api, self,
+                                        preset_prompt_text=preset_prompt_text,
+                                        lora_weight_names=weight_names)
         QTimer.singleShot(0, lambda: self._center_window(dialog))
         dialog.exec()
         try:
@@ -2211,11 +2258,18 @@ class MainWindow(QMainWindow):
         self.unmade_scan_worker = None
         self._pending_dialog_json_path = None
 
+    def _latest_lora_weight_names(self) -> set[str] | None:
+        roots = [root for root in self._lora_search_roots() if root.is_dir()]
+        if not roots:
+            self._refresh_lora_weight_index()
+            return None
+        return set(self._refresh_lora_weight_index())
+
     def _launch_new_wildcard_dialog(self, unmade: list[dict] | None, json_path: str | None) -> None:
         dialog = NewWildcardDialog(
             self.settings, self.repo, self.api, self.folder_children_map,
             unmade_items=unmade, custom_tabs=self.settings.new_wildcard_custom_tabs,
-            parent=self
+            parent=self, lora_weight_names_provider=self._latest_lora_weight_names,
         )
         QTimer.singleShot(0, lambda: self._center_window(dialog))
         if json_path:
@@ -2569,6 +2623,8 @@ class MainWindow(QMainWindow):
         お気に入りノードは favorite_paths との積だけで数える（クリック時の結果と一致させる）。"""
         counts: dict[str, int] = {}
         for entry in self.entries:
+            if self.settings.hide_lost_cards and entry_lost_loras(entry.lora_names, self._lost_lora_names):
+                continue
             parts = entry.folder.split("/") if entry.folder else []
             ancestors = [""] + ["/".join(parts[: i + 1]) for i in range(len(parts))]
             for key in ancestors:
@@ -2844,12 +2900,16 @@ class MainWindow(QMainWindow):
                 key = lora_name_key(name)
                 if key:
                     referenced.add(key)
-        lost = self._compute_lost_lora_names(referenced, index)
+        lost = self._compute_lost_lora_names(referenced, index) if roots else set()
         changed = lost != self._lost_lora_names
         self._lost_lora_names.clear()
         self._lost_lora_names.update(lost)
         if changed:
             self.card_view.viewport().update()
+            if hasattr(self, "folder_tree"):
+                self._refresh_folder_counts_in_place()
+            if getattr(getattr(self, "settings", None), "hide_lost_cards", False):
+                self.schedule_apply_filters()
         return index
 
     def _missing_copy_lora_names(self, text: str) -> list[str]:
@@ -2985,10 +3045,13 @@ class MainWindow(QMainWindow):
         # （`_refresh_lora_weight_index` と同じ理由）
         self._lora_base_model_map.clear()
         self._lora_base_model_map.update(mapping)
+        lost_changed = lost != self._lost_lora_names
         self._lost_lora_names.clear()
         self._lost_lora_names.update(lost)
         self._repopulate_model_filter_combo()
         self.card_view.viewport().update()
+        if lost_changed:
+            self._refresh_folder_counts_in_place()
         self.schedule_apply_filters()
 
     @classmethod
@@ -3018,6 +3081,9 @@ class MainWindow(QMainWindow):
         ワーカースレッドから呼んで安全。
         """
         mapping: dict[str, str] = {}
+        # 未設定・不存在の探索先は判定不能。参照名をすべてLOSTにしない。
+        if not any(root.is_dir() for root in roots):
+            return mapping, set()
 
         def record(name: str, base_model: str, *, overwrite: bool) -> None:
             key = lora_name_key(name)
@@ -3665,6 +3731,8 @@ class MainWindow(QMainWindow):
                 model_filter = ""
 
         def matches(entry: WildcardEntry) -> bool:
+            if self.settings.hide_lost_cards and entry_lost_loras(entry.lora_names, self._lost_lora_names):
+                return False
             if self.current_folder_prefix == "__favorites__":
                 # お気に入りフォルダ：お気に入り登録済みのエントリのみ表示
                 if entry.abs_path not in self.favorite_paths:
@@ -3707,7 +3775,21 @@ class MainWindow(QMainWindow):
                         break
                 if target_index is not None:
                     self.card_view.setCurrentIndex(self.list_model.index(target_index, 0))
+                elif self.settings.hide_lost_cards and any(e.abs_path == selected_abs for e in self.entries):
+                    if self.is_edit_mode and self.editor.document().isModified():
+                        return
+                    selection = self.card_view.selectionModel()
+                    if selection is not None:
+                        with QSignalBlocker(selection):
+                            selection.clear()
+                            self.card_view.setCurrentIndex(QModelIndex())
+                    self._clear_detail()
         else:
+            selection = self.card_view.selectionModel()
+            if selection is not None:
+                with QSignalBlocker(selection):
+                    selection.clear()
+                    self.card_view.setCurrentIndex(QModelIndex())
             self._clear_detail()
 
     def _clear_detail(self) -> None:
@@ -4639,6 +4721,10 @@ class MainWindow(QMainWindow):
 
         # ランダムワイルドカード使用可否は1回だけ尋ねる
         use_random = self._ask_use_random_wildcard()
+        roots = [root for root in self._lora_search_roots() if root.is_dir()]
+        index = self._refresh_lora_weight_index() if use_random else {}
+        self._thumbnail_batch_weight_names = set(index) if use_random and roots else None
+        self._thumbnail_batch_api = ThumbnailApiClient()
 
         # バッチ状態を初期化
         self._thumbnail_batch_queue = list(selected_entries)
@@ -4685,7 +4771,10 @@ class MainWindow(QMainWindow):
         worker_settings = copy.copy(self.settings)
         worker_settings.thumbnail_random_wildcard = self._thumbnail_batch_use_random
         self.thumbnail_generation_thread = QThread(self)
-        self.thumbnail_generation_worker = SingleThumbnailWorker(self.db_path, worker_settings, entry)
+        self.thumbnail_generation_worker = SingleThumbnailWorker(
+            self.db_path, worker_settings, entry,
+            self._thumbnail_batch_weight_names, self._thumbnail_batch_api,
+        )
         self.thumbnail_generation_worker.moveToThread(self.thumbnail_generation_thread)
         self.thumbnail_generation_thread.started.connect(self.thumbnail_generation_worker.run)
         self.thumbnail_generation_worker.finished.connect(self._on_thumbnail_generation_finished)
@@ -4700,6 +4789,7 @@ class MainWindow(QMainWindow):
         self._thumbnail_batch_queue = []
         self._thumbnail_batch_total = 0
         self._thumbnail_batch_use_random = False
+        self._thumbnail_batch_weight_names = None
         self._thumbnail_batch_cancelled = False
         if total > 1:
             if cancelled:
@@ -4740,7 +4830,9 @@ class MainWindow(QMainWindow):
 
         self._missing_thumb_thread = QThread(self)
         self._missing_thumb_worker = MissingThumbnailBatchWorker(
-            self.db_path, self.settings, self.api, targets, use_random
+            self.db_path, self.settings, self.api, targets, use_random,
+            (set(self._refresh_lora_weight_index())
+             if use_random and any(root.is_dir() for root in self._lora_search_roots()) else None),
         )
         self._missing_thumb_worker.moveToThread(self._missing_thumb_thread)
         self._missing_thumb_thread.started.connect(self._missing_thumb_worker.run)

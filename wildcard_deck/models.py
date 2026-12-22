@@ -26,6 +26,7 @@ class AppSettings:
     thumbnail_random_wildcard_root: str = ""
     include_lora_on_copy: bool = True
     thumbnail_size: int = 260
+    hide_lost_cards: bool = False
     random_output_root: str = ""
     random_save_mode: str = "date_folder"
     random_concept_root: str = ""

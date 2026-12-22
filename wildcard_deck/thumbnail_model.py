@@ -52,6 +52,21 @@ def lora_name_key(raw: object) -> str:
     """`<lora:x>` の名前とファイル名の突合に使う正規化キーを返す。"""
     return LORA_NAME_NOISE_RE.sub("", str(raw or "")).strip().lower()
 
+
+def lora_names_missing_weights(names: list[str] | tuple[str, ...] | None,
+                               available: set[str] | None) -> bool:
+    """参照名のうち1つでも実在重み索引に無ければ True。None は判定不能。"""
+    if available is None:
+        return False
+    for raw in names or ():
+        key = lora_name_key(raw)
+        if not key:
+            continue
+        tail = key.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if key not in available and tail not in available:
+            return True
+    return False
+
 # LoRA BaseModel → サムネイル左上バッジの表示名と背景色。
 # new_wildcard_dialog.LoraCardWidget._BASE_MODEL_COLORS と同系色を使う。
 BASE_MODEL_BADGE_LABELS: dict[str, str] = {

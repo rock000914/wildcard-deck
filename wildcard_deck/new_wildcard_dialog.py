@@ -557,11 +557,12 @@ class CharacterTabContent(QWidget):
     def __init__(self, settings: AppSettings, repo: WildcardRepository,
                  api: ThumbnailApiClient, folder_map: dict[str, set[str]],
                  default_root: str = "", parent=None,
-                 on_create=None, on_cancel=None):
+                 on_create=None, on_cancel=None, lora_weight_names_provider=None):
         super().__init__(parent)
         self._settings = settings
         self._repo = repo
         self._api = api
+        self._lora_weight_names_provider = lora_weight_names_provider
         self._folder_map = folder_map
         # ダイアログ下部の [キャンセル][作成] をサイドバー最下部に置くためのコールバック
         self._dlg_on_create = on_create
@@ -1169,7 +1170,8 @@ class CharacterTabContent(QWidget):
         self._btn_gen_all.setEnabled(False)
         self._start_thumb_loading_animation()
         self._thumb_thread = QThread(self)
-        self._thumb_worker = SingleThumbnailWorker(self._repo.db_path, worker_settings, e)
+        weight_names = self._lora_weight_names_provider() if worker_settings.thumbnail_random_wildcard and self._lora_weight_names_provider else None
+        self._thumb_worker = SingleThumbnailWorker(self._repo.db_path, worker_settings, e, weight_names, self._api)
         self._thumb_worker.moveToThread(self._thumb_thread)
         self._thumb_thread.started.connect(self._thumb_worker.run)
         self._thumb_worker.finished.connect(self._thumb_done)
@@ -1225,7 +1227,8 @@ class CharacterTabContent(QWidget):
         worker_settings.thumbnail_random_wildcard = self.chk_use_random_wc.isChecked()
         self._thumb_gen_row = row
         self._thumb_thread = QThread(self)
-        self._thumb_worker = SingleThumbnailWorker(self._repo.db_path, worker_settings, e)
+        weight_names = self._lora_weight_names_provider() if worker_settings.thumbnail_random_wildcard and self._lora_weight_names_provider else None
+        self._thumb_worker = SingleThumbnailWorker(self._repo.db_path, worker_settings, e, weight_names, self._api)
         self._thumb_worker.moveToThread(self._thumb_thread)
         self._thumb_thread.started.connect(self._thumb_worker.run)
         self._thumb_worker.finished.connect(self._on_batch_thumb_done)
@@ -1421,11 +1424,12 @@ class NewWildcardDialog(QDialog):
                  api: ThumbnailApiClient, folder_children_map: dict[str, set[str]],
                  unmade_items: list[dict] | None = None,
                  custom_tabs: list[dict] | None = None,
-                 parent=None):
+                 parent=None, lora_weight_names_provider=None):
         super().__init__(parent)
         self._settings = settings
         self._repo = repo
         self._api = api
+        self._lora_weight_names_provider = lora_weight_names_provider
         self._folder_map = folder_children_map
         self.created_entries: list[WildcardEntry] = []
         self._unmade_items = unmade_items
@@ -1518,7 +1522,8 @@ class NewWildcardDialog(QDialog):
         # 初期キャラクタータブ (index 0)
         char_tab = CharacterTabContent(
             self._settings, self._repo, self._api, self._folder_map,
-            parent=self, **self._tab_footer_callbacks(),
+            parent=self, lora_weight_names_provider=self._lora_weight_names_provider,
+            **self._tab_footer_callbacks(),
         )
         # 保存先変更時に settings.random_character_root も更新
         char_tab.inp_folder._edit.textChanged.connect(self._on_character_folder_changed)
@@ -1531,6 +1536,7 @@ class NewWildcardDialog(QDialog):
             ct = CharacterTabContent(
                 self._settings, self._repo, self._api, self._folder_map,
                 default_root=save_path, parent=self,
+                lora_weight_names_provider=self._lora_weight_names_provider,
                 **self._tab_footer_callbacks(),
             )
             plus_idx = self.tabs.count()
@@ -1886,6 +1892,7 @@ class NewWildcardDialog(QDialog):
         tab_widget = CharacterTabContent(
             self._settings, self._repo, self._api, self._folder_map,
             default_root=save_path, parent=self,
+            lora_weight_names_provider=self._lora_weight_names_provider,
             **self._tab_footer_callbacks(),
         )
         plus_idx = count - 1

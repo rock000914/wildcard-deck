@@ -27,6 +27,7 @@ Wildcard Deck keeps a growing collection of `.txt` wildcard files organized, sea
 ### Library & Search
 
 - Load, edit, and save `.txt` wildcard files
+- Hide LOST cards from the list and exclude them from random selections
 - Browse by folder tree, with per-folder counts
 - Search across file names, file contents, custom tags, and LoRA names
 - Copy with or without LoRA tags

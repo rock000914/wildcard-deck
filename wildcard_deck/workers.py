@@ -25,6 +25,8 @@ from .repository import (
     WildcardRepository,
     _safe_resolve_path,
 )
+from .repository import extract_lora_names
+from .thumbnail_model import lora_names_missing_weights
 
 
 def collect_txt_files(root: Path, include_subfolders: bool) -> list[Path]:
@@ -65,6 +67,7 @@ class RandomGenerationRequest:
     seed: int
     checkpoint_name: str
     adetailer_enabled: bool
+    lora_weight_names: set[str] | None = None
 
 
 class RandomGenerationWorker(QObject):
@@ -77,17 +80,42 @@ class RandomGenerationWorker(QObject):
         self.api = api
         self.repo = repo
         self.request = request
+        self._eligible_cache: dict[tuple[str, bool], list[tuple[Path, str]]] = {}
 
     def _pick_random_prompt(self, root_text: str, include_subfolders: bool) -> tuple[str, str]:
         root = Path(root_text)
-        candidates = collect_txt_files(root, include_subfolders)
-        if not candidates:
+        cache_key = (str(root.resolve()) if root.exists() else str(root), include_subfolders)
+        if self.request.lora_weight_names is None:
+            candidates = collect_txt_files(root, include_subfolders)
+            if not candidates:
+                raise FileNotFoundError(f"ワイルドカード候補が見つかりません: {root}")
+            path = random.choice(candidates)
+            content = self.repo.load_entry_content(path)
+            prompt = extract_prompt_line(content)
+            if not prompt:
+                raise ValueError(f"プロンプトとして使える行がありません: {path}")
+            return prompt, str(path)
+        eligible = self._eligible_cache.get(cache_key)
+        if eligible is None:
+            eligible = []
+            total = lost = 0
+            for candidate in collect_txt_files(root, include_subfolders):
+                content = self.repo.load_entry_content(candidate)
+                prompt = extract_prompt_line(content)
+                if not prompt:
+                    continue
+                total += 1
+                if lora_names_missing_weights(extract_lora_names(content), self.request.lora_weight_names):
+                    lost += 1
+                    continue
+                eligible.append((candidate, prompt))
+            self._eligible_cache[cache_key] = eligible
+            log.info("ランダムwildcard候補: total=%d lost=%d remaining=%d", total, lost, len(eligible))
+            if not eligible:
+                raise ValueError(f"抽選候補がすべてLOSTのため生成できません（候補{total}件中LOST{lost}件）")
+        if not eligible:
             raise FileNotFoundError(f"ワイルドカード候補が見つかりません: {root}")
-        path = random.choice(candidates)
-        content = self.repo.load_entry_content(path)
-        prompt = extract_prompt_line(content)
-        if not prompt:
-            raise ValueError(f"プロンプトとして使える行がありません: {path}")
+        path, prompt = random.choice(eligible)
         return prompt, str(path)
 
     def _build_prompt(self, wildcard_text: str) -> str:
@@ -279,13 +307,10 @@ class RescanWorker(QObject):
         try:
             repo = WildcardRepository(self.db_path)
 
-            db_count = repo.db_entry_count()
-            if db_count > 0:
-                disk_count = repo.count_txt_files_on_disk(self.settings)
-                if disk_count == db_count:
-                    self.finished.emit({"scanned": db_count, "updated": 0, "deleted": 0, "quick": True})
-                    return
-
+            # 【2026-12-07 修正】旧実装は「DB件数 == ディスク件数」だけで
+            # quick 完了し、内容編集（mtime 更新のみ）を一切反映しなかった。
+            # scan_library 自体がファイル単位で mtime を比較して差分だけを
+            # upsert するため、quick スキップは不要かつ有害。常にスキャンする。
             _PROGRESS_INTERVAL = 50
             _last_emitted: list[int] = [-1]
 
@@ -431,7 +456,7 @@ class MissingThumbnailBatchWorker(QObject):
                 break
             self.progress.emit(index, total, entry.name)
             try:
-                self.api.generate_thumbnail(worker_settings, entry)
+                self.api.generate_thumbnail(worker_settings, entry, self.lora_weight_names)
                 repo = WildcardRepository(self.db_path)
                 refreshed = repo.refresh_entry(self.settings, Path(entry.abs_path))
                 done += 1

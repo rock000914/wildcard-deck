@@ -15,6 +15,8 @@ from PIL import Image
 
 from .models import AppSettings, WildcardEntry
 from .repository import ensure_thumbnail_destination
+from .repository import extract_lora_names
+from .thumbnail_model import lora_names_missing_weights
 
 
 def friendly_api_error(exc: BaseException, settings: AppSettings | None = None) -> str:
@@ -65,6 +67,9 @@ def friendly_api_error(exc: BaseException, settings: AppSettings | None = None) 
 
 
 class ThumbnailApiClient:
+    def __init__(self) -> None:
+        self._random_wildcard_cache: dict[tuple[str, frozenset[str] | None], list[tuple[Path, str]]] = {}
+
     def test_connection(self, settings: AppSettings) -> None:
         """API が応答するか確認する。
 
@@ -147,11 +152,14 @@ class ThumbnailApiClient:
             raise ValueError("API response is not a JSON object.")
         return data
 
-    def generate_thumbnail(self, settings: AppSettings, entry: WildcardEntry) -> Path:
+    def generate_thumbnail(self, settings: AppSettings, entry: WildcardEntry,
+                           lora_weight_names: set[str] | None = None) -> Path:
         body = self._pick_prompt(entry.content)
 
         if settings.thumbnail_random_wildcard and settings.thumbnail_random_wildcard_root:
-            random_prompt = self._pick_random_wildcard(settings.thumbnail_random_wildcard_root, entry.abs_path)
+            random_prompt = self._pick_random_wildcard(
+                settings.thumbnail_random_wildcard_root, entry.abs_path, lora_weight_names
+            )
             if random_prompt:
                 body = f"{random_prompt}, {body}"
 
@@ -211,8 +219,8 @@ class ThumbnailApiClient:
                 return line
         return ""
 
-    @staticmethod
-    def _pick_random_wildcard(folder: str, exclude_path: str) -> str:
+    def _pick_random_wildcard(self, folder: str, exclude_path: str,
+                              lora_weight_names: set[str] | None = None) -> str:
         """指定フォルダからランダムに wildcard を1つ選び、先頭プロンプト行を返す。
 
         M6 修正: 以前は ``encoding="utf-8"`` 固定で cp932 ファイルで落ちた。
@@ -247,6 +255,39 @@ class ThumbnailApiClient:
                     candidates.append(p)
         if not candidates:
             return ""
+        if lora_weight_names is not None:
+            cache_key = (str(root.resolve()), frozenset(lora_weight_names))
+            eligible = self._random_wildcard_cache.get(cache_key)
+            if eligible is None:
+                eligible = []
+                total = lost = 0
+                for candidate in root.glob("*.txt"):
+                    text = ""
+                    for encoding in ("utf-8", "utf-8-sig", "cp932"):
+                        try:
+                            text = candidate.read_text(encoding=encoding)
+                            break
+                        except UnicodeDecodeError:
+                            continue
+                    else:
+                        text = candidate.read_text(encoding="utf-8", errors="replace")
+                    prompt = self._pick_prompt(text)
+                    if not prompt:
+                        continue
+                    total += 1
+                    if lora_names_missing_weights(extract_lora_names(text), lora_weight_names):
+                        lost += 1
+                        continue
+                    eligible.append((candidate, prompt))
+                self._random_wildcard_cache[cache_key] = eligible
+                if not eligible:
+                    log.info("ランダム合成候補がすべてLOST: total=%d lost=%d", total, lost)
+                    return ""
+            excluded = Path(exclude_path)
+            eligible = [pair for pair in eligible if pair[0].resolve() != exclude_resolved]
+            if not eligible:
+                return ""
+            return random.choice(eligible)[1]
         chosen = random.choice(candidates)
         # M6 修正: repository._read_text_file と同じエンコーディングフォールバック
         content = ""
