@@ -9,7 +9,7 @@ import os
 import re
 import struct
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 import random
@@ -575,31 +575,13 @@ class RandomGenerationDialog(QDialog):
             except ValueError:
                 return default
 
-        return AppSettings(
-            library_root=base_settings.library_root,
-            thumbnail_root=base_settings.thumbnail_root,
-            source_wildcard_root=base_settings.source_wildcard_root,
-            source_thumbnail_root=base_settings.source_thumbnail_root,
-            lora_root=base_settings.lora_root,
-            api_base_url=base_settings.api_base_url,
-            api_timeout_sec=base_settings.api_timeout_sec,
-            generation_prompt_prefix=base_settings.generation_prompt_prefix,
-            generation_negative_prompt=base_settings.generation_negative_prompt,
-            generation_width=base_settings.generation_width,
-            generation_height=base_settings.generation_height,
-            generation_steps=base_settings.generation_steps,
-            generation_cfg_scale=base_settings.generation_cfg_scale,
-            generation_sampler_name=base_settings.generation_sampler_name,
-            generation_extra_payload_json=base_settings.generation_extra_payload_json,
-            include_lora_on_copy=base_settings.include_lora_on_copy,
-            thumbnail_size=base_settings.thumbnail_size,
+        return replace(
+            base_settings,
             random_output_root=self.output_root["line_edit"].text().strip() or base_settings.random_output_root,
             random_save_mode=str(self.save_mode.currentData() or "direct"),
             random_concept_root=self.wildcard_root["line_edit"].text().strip() or base_settings.random_concept_root,
             random_concept_include_subfolders=bool(self.wildcard_include_subfolders.currentData()),
             random_wildcard_per_generation=self.wildcard_per_generation.isChecked(),
-            random_character_root=base_settings.random_character_root,
-            random_character_include_subfolders=base_settings.random_character_include_subfolders,
             random_prompt=self.prompt_edit.toPlainText().strip(),
             random_negative_prompt=self.negative_prompt_edit.toPlainText(),
             random_width=_pi(self.random_width.text(), base_settings.random_width),
@@ -613,17 +595,6 @@ class RandomGenerationDialog(QDialog):
             random_seed=_pi(self.random_seed.text(), base_settings.random_seed),
             random_checkpoint_name=self.random_checkpoint_name.currentText().strip(),
             random_adetailer_enabled=self.random_adetailer_enabled.isChecked(),
-            window_width=base_settings.window_width,
-            window_height=base_settings.window_height,
-            window_maximized=base_settings.window_maximized,
-            splitter_sizes=base_settings.splitter_sizes,
-            left_split_sizes=base_settings.left_split_sizes,
-            last_folder=base_settings.last_folder,
-            sort_mode=base_settings.sort_mode,
-            sort_key=base_settings.sort_key,
-            sort_order=base_settings.sort_order,
-            scroll_step=base_settings.scroll_step,
-            new_wildcard_custom_tabs=base_settings.new_wildcard_custom_tabs,
         )
 
     def _on_generation_finished(self, saved_paths: list[str], prompt: str) -> None:
@@ -4975,22 +4946,21 @@ class MainWindow(QMainWindow):
             return
         # サムネイルバッチ生成をキャンセル
         self._cancel_thumbnail_batch()
+        worker_threads = (
+            (self.rescan_worker, self.rescan_thread),
+            (self._missing_thumb_worker, self._missing_thumb_thread),
+            (self.unmade_scan_worker, self.unmade_scan_thread),
+        )
+        for worker, thread in worker_threads:
+            self._cancel_and_wait_worker(worker, thread)
         # Let outstanding thumbnail/content jobs finish cleanly so they do not
         # emit into deleted QObject signal sources during shutdown.
         self._api_monitor.stop()
-        self._api_monitor.wait(2000)
-        QThreadPool.globalInstance().waitForDone(2000)
-        if self.cached_load_thread is not None and self.cached_load_thread.isRunning():
-            self.cached_load_thread.quit()
-            self.cached_load_thread.wait(2000)
+        self._api_monitor.wait()
+        QThreadPool.globalInstance().waitForDone()
+        for thread in (self.cached_load_thread, self.thumbnail_generation_thread):
+            self._cancel_and_wait_worker(None, thread)
         self._stop_thumbnail_loading_feedback()
-        self._cleanup_thumbnail_generation_worker()
-        if self.rescan_thread is not None and self.rescan_thread.isRunning():
-            self.rescan_thread.quit()
-            self.rescan_thread.wait(2000)
-        if self.unmade_scan_thread is not None and self.unmade_scan_thread.isRunning():
-            self.unmade_scan_thread.quit()
-            self.unmade_scan_thread.wait(2000)
         self._cleanup_wildcard_preview_thumbnails()
         normal = self.normalGeometry()
         self.settings.window_maximized = self.isMaximized()
@@ -5006,4 +4976,12 @@ class MainWindow(QMainWindow):
         self.settings.last_folder = "" if self.current_folder_prefix.startswith("__favorites__") else self.current_folder_prefix
         self.ui_state_store.save(self.settings)
         super().closeEvent(event)
+
+    @staticmethod
+    def _cancel_and_wait_worker(worker, thread) -> None:
+        if worker is not None and callable(getattr(worker, "cancel", None)):
+            worker.cancel()
+        if thread is not None and thread.isRunning():
+            thread.quit()
+            thread.wait()
 

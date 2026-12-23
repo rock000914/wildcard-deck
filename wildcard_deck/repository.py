@@ -601,6 +601,20 @@ class WildcardRepository:
         dest_txt = dest_dir / src_txt.name
         dest_sidecar = sidecar_metadata_path(dest_txt)
 
+        if dest_txt.exists() and _safe_resolve_path(dest_txt) != _safe_resolve_path(src_txt):
+            raise FileExistsError(f"移動先に同名カードがあります: {dest_txt}")
+        if dest_sidecar.exists() and _safe_resolve_path(dest_sidecar) != _safe_resolve_path(src_sidecar):
+            raise FileExistsError(f"移動先に同名カードのメタデータがあります: {dest_sidecar}")
+
+        if src_thumb and Path(src_thumb).exists():
+            if clean_folder:
+                thumb_dest_dir = _safe_resolve_path(thumbnail_root / Path(*parts))
+            else:
+                thumb_dest_dir = thumbnail_root
+            thumb_dest = thumb_dest_dir / Path(src_thumb).name
+            if thumb_dest.exists() and _safe_resolve_path(thumb_dest) != _safe_resolve_path(src_thumb):
+                raise FileExistsError(f"移動先に同名サムネイルがあります: {thumb_dest}")
+
         dest_dir.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src_txt), str(dest_txt))
 

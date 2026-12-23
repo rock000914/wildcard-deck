@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from dataclasses import fields
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -21,8 +22,9 @@ from wildcard_deck.config import SettingsStore, UIStateStore
 from wildcard_deck.models import AppSettings
 from wildcard_deck.thumbnail_model import entry_lost_loras, lora_names_missing_weights
 from wildcard_deck.api import ThumbnailApiClient
+from wildcard_deck.repository import WildcardRepository
 from wildcard_deck.workers import RandomGenerationWorker
-from wildcard_deck.main_window import MainWindow
+from wildcard_deck.main_window import MainWindow, RandomGenerationDialog
 from PySide6.QtCore import Qt, QItemSelectionModel
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtGui import QFont, QFontDatabase
@@ -97,6 +99,64 @@ class HideLostCardsTests(unittest.TestCase):
         client = ThumbnailApiClient()
         for _ in range(10):
             self.assertIn("good", client._pick_random_wildcard(str(root), "", {"exists"}))
+
+    def test_thumbnail_generation_reloads_empty_summary_content(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_empty_summary_"))
+        card = app_dir / "card.txt"
+        card.write_text("real card body", encoding="utf-8")
+        settings = AppSettings.default(app_dir)
+        settings.generation_prompt_prefix = "prefix"
+        entry = SimpleNamespace(content="", abs_path=str(card), rel_path="card.txt")
+        api = ThumbnailApiClient()
+        payloads = []
+        png = base64.b64encode(Image.new("RGB", (2, 2), "red").tobytes()).decode("ascii")
+        # PNG応答を作る
+        stream = io.BytesIO()
+        Image.new("RGB", (2, 2), "red").save(stream, format="PNG")
+        response = {"images": [base64.b64encode(stream.getvalue()).decode("ascii")]}
+        with patch.object(api, "request_txt2img", side_effect=lambda _settings, payload: (payloads.append(payload) or response)):
+            api.generate_thumbnail(settings, entry)
+            self.assertIn("real card body", payloads[0]["prompt"])
+            card.write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "本文が空"):
+                api.generate_thumbnail(settings, entry)
+            self.assertEqual(len(payloads), 1)
+
+    def test_move_entry_refuses_same_name_without_overwriting_destination(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_move_collision_"))
+        settings = AppSettings.default(app_dir)
+        source = Path(settings.library_root) / "A" / "same.txt"
+        destination = Path(settings.library_root) / "B" / "same.txt"
+        source.parent.mkdir(parents=True)
+        destination.parent.mkdir(parents=True)
+        source.write_text("source body", encoding="utf-8")
+        destination.write_text("destination body", encoding="utf-8")
+        repo = WildcardRepository(app_dir / "db.sqlite")
+        entry = repo.refresh_entry(settings, source)
+        with self.assertRaisesRegex(FileExistsError, "同名カード"):
+            repo.move_entry(settings, entry, "B")
+        self.assertEqual(source.read_text(encoding="utf-8"), "source body")
+        self.assertEqual(destination.read_text(encoding="utf-8"), "destination body")
+
+    def test_shutdown_cancels_worker_and_waits_for_thread(self):
+        calls = []
+
+        class Worker:
+            def cancel(self):
+                calls.append("cancel")
+
+        class Thread:
+            running = True
+            def isRunning(self):
+                return self.running
+            def quit(self):
+                calls.append("quit")
+                self.running = False
+            def wait(self):
+                calls.append("wait")
+
+        MainWindow._cancel_and_wait_worker(Worker(), Thread())
+        self.assertEqual(calls, ["cancel", "quit", "wait"])
 
 
 class GuiHideLostAcceptanceTests(unittest.TestCase):
@@ -486,6 +546,24 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
         window.lora_filter_search.clear()
         self.app.processEvents()
         self.assertTrue(all(not window.lora_cloud.item(i).isHidden() for i in range(window.lora_cloud.count())))
+
+    def test_random_dialog_preserves_all_unedited_settings(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_random_settings_"))
+        settings = AppSettings.default(app_dir)
+        settings.ui_language = "en"
+        settings.thumbnail_random_wildcard = True
+        settings.thumbnail_random_wildcard_root = str(app_dir / "wildcards")
+        settings.generation_adetailer_enabled = True
+        settings.hide_lost_cards = True
+        settings.lora_sort_mode = "name_asc"
+        repo = __import__("wildcard_deck.repository", fromlist=["WildcardRepository"]).WildcardRepository(app_dir / "db.sqlite")
+        dialog = RandomGenerationDialog(settings, repo, ThumbnailApiClient())
+        result = dialog.build_settings(settings)
+        for name in ("ui_language", "thumbnail_random_wildcard", "thumbnail_random_wildcard_root",
+                     "generation_adetailer_enabled", "hide_lost_cards", "lora_sort_mode"):
+            self.assertEqual(getattr(result, name), getattr(settings, name), name)
+        self.assertEqual(len(fields(AppSettings)), len(fields(type(result))))
+        dialog.close()
 
 
 if __name__ == "__main__":

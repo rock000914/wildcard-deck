@@ -154,7 +154,18 @@ class ThumbnailApiClient:
 
     def generate_thumbnail(self, settings: AppSettings, entry: WildcardEntry,
                            lora_weight_names: set[str] | None = None) -> Path:
-        body = self._pick_prompt(entry.content)
+        content = entry.content
+        if not content.strip():
+            path = Path(entry.abs_path)
+            for encoding in ("utf-8-sig", "cp932", "utf-8"):
+                try:
+                    content = path.read_text(encoding=encoding)
+                    break
+                except UnicodeDecodeError:
+                    continue
+        body = self._pick_prompt(content)
+        if not body.strip():
+            raise ValueError(f"サムネイル生成対象の本文が空です: {entry.abs_path}")
 
         if settings.thumbnail_random_wildcard and settings.thumbnail_random_wildcard_root:
             random_prompt = self._pick_random_wildcard(
