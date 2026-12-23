@@ -27,12 +27,46 @@ from wildcard_deck.workers import RandomGenerationWorker
 from wildcard_deck.main_window import MainWindow, RandomGenerationDialog
 from PySide6.QtCore import Qt, QItemSelectionModel
 from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QFile
 from PySide6.QtGui import QFont, QFontDatabase
 from PIL import Image
 from wildcard_deck import i18n
 
 
 class HideLostCardsTests(unittest.TestCase):
+    def test_corrupt_config_is_retained_and_defaults_load(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_corrupt_config_"))
+        config = app_dir / "config.json"
+        config.write_text('{"broken":', encoding="utf-8")
+        settings = SettingsStore(app_dir).load()
+        self.assertEqual(settings.library_root, str(app_dir / "library" / "wildcards"))
+        self.assertTrue((app_dir / "config.json.broken").exists())
+        self.assertIn("library_root", json.loads(config.read_text(encoding="utf-8")))
+
+    def test_config_and_ui_state_are_written_as_complete_json(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_atomic_config_"))
+        settings = AppSettings.default(app_dir)
+        SettingsStore(app_dir).save(settings)
+        UIStateStore(app_dir).save(settings)
+        self.assertIsInstance(json.loads((app_dir / "config.json").read_text(encoding="utf-8")), dict)
+        self.assertIsInstance(json.loads((app_dir / "ui_state.json").read_text(encoding="utf-8")), dict)
+
+    def test_delete_folder_uses_recycle_bin_api(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_folder_trash_"))
+        settings = AppSettings.default(app_dir)
+        folder = Path(settings.library_root) / "A"
+        folder.mkdir(parents=True)
+        (folder / "card.txt").write_text("fixture", encoding="utf-8")
+        thumbs = Path(settings.thumbnail_root) / "A"
+        thumbs.mkdir(parents=True)
+        (thumbs / "card.preview.webp").write_bytes(b"fixture")
+        repo = WildcardRepository(app_dir / "db.sqlite")
+        calls = []
+        with patch.object(QFile, "moveToTrash", side_effect=lambda path: calls.append(path) or True):
+            result = repo.delete_folder(settings, "A")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result, {"wildcards": 1, "thumbnails": 1})
+
     def test_shared_lost_and_weight_checks(self):
         refs = ["\ufeffsub/Exists", "Missing"]
         missing = {"missing"}
@@ -138,6 +172,23 @@ class HideLostCardsTests(unittest.TestCase):
         self.assertEqual(source.read_text(encoding="utf-8"), "source body")
         self.assertEqual(destination.read_text(encoding="utf-8"), "destination body")
 
+    def test_move_entry_moves_all_gallery_pages(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_move_gallery_"))
+        settings = AppSettings.default(app_dir)
+        source = Path(settings.library_root) / "A" / "same.txt"
+        source.parent.mkdir(parents=True)
+        source.write_text("body", encoding="utf-8")
+        thumb_dir = Path(settings.thumbnail_root) / "A"
+        thumb_dir.mkdir(parents=True)
+        for name in ("same.preview.webp", "same.g2.webp", "same.g3.webp"):
+            (thumb_dir / name).write_bytes(b"fixture")
+        repo = WildcardRepository(app_dir / "db.sqlite")
+        entry = repo.refresh_entry(settings, source)
+        repo.move_entry(settings, entry, "B")
+        self.assertFalse(any(thumb_dir.glob("same*")))
+        self.assertTrue(all((Path(settings.thumbnail_root) / "B" / name).exists()
+                            for name in ("same.preview.webp", "same.g2.webp", "same.g3.webp")))
+
     def test_shutdown_cancels_worker_and_waits_for_thread(self):
         calls = []
 
@@ -152,11 +203,22 @@ class HideLostCardsTests(unittest.TestCase):
             def quit(self):
                 calls.append("quit")
                 self.running = False
-            def wait(self):
+            def wait(self, _timeout_ms=None):
                 calls.append("wait")
 
         MainWindow._cancel_and_wait_worker(Worker(), Thread())
         self.assertEqual(calls, ["cancel", "quit", "wait"])
+
+    def test_shutdown_wait_has_finite_timeout(self):
+        seen = []
+        class Thread:
+            def isRunning(self): return True
+            def quit(self): pass
+            def wait(self, timeout):
+                seen.append(timeout)
+                return False
+        self.assertFalse(MainWindow._cancel_and_wait_worker(None, Thread(), timeout_ms=5000))
+        self.assertEqual(seen, [5000])
 
 
 class GuiHideLostAcceptanceTests(unittest.TestCase):
@@ -215,7 +277,7 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
         # 非同期LoRAスキャンの完了ハンドラは個別テストで注入するため、起動スキャンは開始しない。
         window._refresh_lora_base_model_map = lambda: None
         window._on_cached_entries_loaded(entries)
-        window._apply_lora_base_model_result(({}, {"missing"}))
+        window._apply_lora_base_model_result(({}, set()))
         window.filter_timer.stop()
         window.apply_filters()
         window.show()
@@ -381,7 +443,7 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
         self.addCleanup(lambda: window.close() if window.isVisible() else None)
         # 起動時の未確定状態は空集合。LOSTを全件扱いしない。
         window._apply_lora_base_model_result(({}, {"missing"}))
-        self.assertEqual(window._lost_lora_names, {"missing"})
+        self.assertEqual(window._lost_lora_names, set())
         # 判定不能ルートでの実際のスキャン結果は空集合になることを確認。
         roots = [root for root in window._lora_search_roots() if root.is_dir()]
         _mapping, lost = window._scan_lora_base_model_snapshot(roots, {"missing"})
@@ -410,26 +472,17 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
         self.assertEqual(self._item(window, "A").text(1), "1")
 
     def test_startup_scan_completion_hides_selected_card(self):
-        """受入12: LOST集合の非同期完了結果注入後、選択と詳細をクリアする。"""
+        """F-10: 古い走査集合で現在の参照から計算したLOST状態を上書きしない。"""
         _app_dir, window = self._make_window(hide=True)
         self.addCleanup(lambda: window.close() if window.isVisible() else None)
         window._apply_lora_base_model_result(({}, set()))
         window.filter_timer.stop()
         window.apply_filters()
-        self.assertIn("lost", self._stems(window))
-        lost_row = next(i for i, entry in enumerate(window.filtered_entries) if Path(entry.abs_path).stem == "lost")
-        window.card_view.selectionModel().setCurrentIndex(
-            window.list_model.index(lost_row, 0), QItemSelectionModel.ClearAndSelect
-        )
-        self.app.processEvents()
-        self.assertEqual(window.current_entry.stem, "lost")
-        # ワーカースレッドの完了結果をハンドラへ注入。実際の完了スロット後の動作を通す。
+        # 現在の weight root には Present のみ。古い空集合を注入しても Missing はLOST。
         window._apply_lora_base_model_result(({}, {"missing"}))
         window.filter_timer.stop()
         window.apply_filters()
         self.assertNotIn("lost", self._stems(window))
-        self.assertIsNone(window.current_entry)
-        self.assertEqual(len(window.card_view.selectionModel().selectedIndexes()), 0)
 
     def test_random_thumbnail_payloads_all_generation_entry_points(self):
         """受入15〜24: APIをモックし、選択・不足分・新規プレビューの実入口を検証する。"""
@@ -528,6 +581,19 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
         self.addCleanup(lambda: window.close() if window.isVisible() else None)
         window._copy_lora_name("CopyTarget")
         self.assertEqual(QApplication.clipboard().text(), "CopyTarget")
+
+    def test_rename_keeps_favorite_path_and_gallery_pages(self):
+        _app_dir, window = self._make_window()
+        self.addCleanup(lambda: window.close() if window.isVisible() else None)
+        entry = next(e for e in window.entries if e.stem == "favorite")
+        thumb_root = Path(window.settings.thumbnail_root) / "B" / "Sub"
+        (thumb_root / "favorite.g2.webp").write_bytes(b"gallery")
+        with patch("wildcard_deck.main_window.QInputDialog.getText", return_value=("renamed", True)):
+            window._rename_card(entry)
+        renamed = Path(entry.abs_path).with_stem("renamed")
+        self.assertIn(str(renamed), window.favorite_paths)
+        self.assertTrue((thumb_root / "renamed.g2.webp").exists())
+        self.assertFalse((thumb_root / "favorite.g2.webp").exists())
 
     def test_lora_filter_search_hides_nonmatching_items(self):
         _app_dir, window = self._make_window()

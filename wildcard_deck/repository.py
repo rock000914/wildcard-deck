@@ -6,9 +6,11 @@ import re
 import shutil
 import os
 import sqlite3
+import tempfile
 from pathlib import Path
 import time
 from datetime import datetime
+from PySide6.QtCore import QFile
 
 log = logging.getLogger(__name__)
 
@@ -73,6 +75,16 @@ def natural_sort_key(text: str) -> tuple[object, ...]:
 
 def sidecar_metadata_path(txt_path: Path) -> Path:
     return txt_path.with_suffix(txt_path.suffix + ".wcm.json")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp_name, path)
 
 
 def strip_lora_tags(text: str) -> str:
@@ -511,7 +523,7 @@ class WildcardRepository:
     def save_entry(self, settings: AppSettings, entry: WildcardEntry, content: str, custom_tags: list[str]) -> WildcardEntry:
         txt_path = Path(entry.abs_path)
         txt_path.parent.mkdir(parents=True, exist_ok=True)
-        txt_path.write_text(content, encoding="utf-8")
+        atomic_write_text(txt_path, content)
 
         sidecar_path = sidecar_metadata_path(txt_path)
         sidecar_data = {}
@@ -524,7 +536,7 @@ class WildcardRepository:
                 sidecar_data = {}
         sidecar_data["custom_tags"] = sorted({tag.strip() for tag in custom_tags if tag.strip()})
         sidecar_data["is_favorite"] = entry.is_favorite
-        sidecar_path.write_text(json.dumps(sidecar_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(sidecar_path, json.dumps(sidecar_data, ensure_ascii=False, indent=2))
         return self.refresh_entry(settings, txt_path)
 
     def set_favorite(self, settings: AppSettings, entry: WildcardEntry, is_favorite: bool) -> None:
@@ -606,14 +618,25 @@ class WildcardRepository:
         if dest_sidecar.exists() and _safe_resolve_path(dest_sidecar) != _safe_resolve_path(src_sidecar):
             raise FileExistsError(f"移動先に同名カードのメタデータがあります: {dest_sidecar}")
 
+        image_moves: list[tuple[Path, Path]] = []
         if src_thumb and Path(src_thumb).exists():
             if clean_folder:
                 thumb_dest_dir = _safe_resolve_path(thumbnail_root / Path(*parts))
             else:
                 thumb_dest_dir = thumbnail_root
-            thumb_dest = thumb_dest_dir / Path(src_thumb).name
-            if thumb_dest.exists() and _safe_resolve_path(thumb_dest) != _safe_resolve_path(src_thumb):
-                raise FileExistsError(f"移動先に同名サムネイルがあります: {thumb_dest}")
+            if thumb_dest_dir != thumbnail_root and thumbnail_root not in thumb_dest_dir.parents:
+                raise ValueError("サムネイル移動先がルート外です。")
+            gallery_names = build_thumbnail_gallery_index(
+                thumbnail_folder_listing(thumbnail_root, entry.rel_path)
+            ).get(src_txt.stem, [])
+            image_moves = [
+                (Path(src_thumb).parent / name, thumb_dest_dir / name)
+                for name in (gallery_names or [Path(src_thumb).name])
+            ]
+            collisions = [dest for source, dest in image_moves
+                          if source.exists() and dest.exists() and _safe_resolve_path(source) != _safe_resolve_path(dest)]
+            if collisions:
+                raise FileExistsError(f"移動先に同名サムネイルがあります: {collisions[0]}")
 
         dest_dir.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src_txt), str(dest_txt))
@@ -630,8 +653,9 @@ class WildcardRepository:
             if thumb_dest_dir != thumbnail_root and thumbnail_root not in thumb_dest_dir.parents:
                 raise ValueError("サムネイル移動先がルート外です。")
             thumb_dest_dir.mkdir(parents=True, exist_ok=True)
-            thumb_dest = thumb_dest_dir / Path(src_thumb).name
-            shutil.move(str(src_thumb), str(thumb_dest))
+            for source_image, destination_image in image_moves:
+                if source_image.exists():
+                    shutil.move(str(source_image), str(destination_image))
 
         self.delete_entry(entry.abs_path)
         return self.refresh_entry(settings, dest_txt)
@@ -655,9 +679,10 @@ class WildcardRepository:
         wildcard_count = sum(1 for _ in target_folder.rglob("*.txt"))
         thumbnail_count = sum(1 for _ in target_thumbnails.rglob("*")) if target_thumbnails.exists() else 0
 
-        shutil.rmtree(target_folder)
-        if target_thumbnails.exists():
-            shutil.rmtree(target_thumbnails)
+        if not QFile.moveToTrash(str(target_folder)):
+            raise OSError(f"フォルダをゴミ箱へ移動できませんでした: {target_folder}")
+        if target_thumbnails.exists() and not QFile.moveToTrash(str(target_thumbnails)):
+            raise OSError(f"サムネイルフォルダをゴミ箱へ移動できませんでした: {target_thumbnails}")
 
         return {"wildcards": wildcard_count, "thumbnails": thumbnail_count}
 

@@ -1,10 +1,26 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
 from .models import AppSettings
+
+
+def _atomic_json_write(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    except Exception:
+        # Keep recoverability: scratch files are retained for inspection.
+        raise
 
 
 class SettingsStore:
@@ -18,8 +34,21 @@ class SettingsStore:
             self.save(settings)
             return settings
 
-        with self.path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        try:
+            with self.path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if not isinstance(data, dict):
+                raise ValueError("config.json のトップレベルは object である必要があります")
+        except (OSError, ValueError, json.JSONDecodeError):
+            broken = self.path.with_name(self.path.name + ".broken")
+            suffix = 1
+            while broken.exists():
+                broken = self.path.with_name(f"{self.path.name}.broken.{suffix}")
+                suffix += 1
+            os.replace(self.path, broken)
+            settings = AppSettings.default(self.app_dir)
+            self.save(settings)
+            return settings
 
         defaults = asdict(AppSettings.default(self.app_dir))
         defaults.update({k: v for k, v in data.items() if k in defaults})
@@ -36,9 +65,8 @@ class SettingsStore:
 
     def save(self, settings: AppSettings) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8") as handle:
-            data = asdict(settings)
-            for key in (
+        data = asdict(settings)
+        for key in (
                 "window_width",
                 "window_height",
                 "window_maximized",
@@ -48,9 +76,9 @@ class SettingsStore:
                 "sort_mode",
                 "thumbnail_size",
                 "hide_lost_cards",
-            ):
-                data.pop(key, None)
-            json.dump(data, handle, ensure_ascii=False, indent=2)
+        ):
+            data.pop(key, None)
+        _atomic_json_write(self.path, data)
 
 
 class UIStateStore:
@@ -84,5 +112,4 @@ class UIStateStore:
             "hide_lost_cards": settings.hide_lost_cards,
             "lora_sort_mode": settings.lora_sort_mode,
         }
-        with self.path.open("w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
+        _atomic_json_write(self.path, data)

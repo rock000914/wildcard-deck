@@ -71,7 +71,7 @@ from .icons import icon_folder, icon_home, icon_lora, icon_new_card, icon_panel,
 from . import theme
 from . import i18n
 from .models import AppSettings, WildcardEntry
-from .repository import CONFLICT_POLICIES, OperationCancelledError, WildcardRepository, ensure_thumbnail_destination, next_gallery_slot, sidecar_metadata_path, strip_lora_tags, parse_prompt_tags, extract_lora_names, _safe_resolve_path
+from .repository import CONFLICT_POLICIES, OperationCancelledError, WildcardRepository, ensure_thumbnail_destination, next_gallery_slot, sidecar_metadata_path, strip_lora_tags, parse_prompt_tags, extract_lora_names, _safe_resolve_path, build_thumbnail_gallery_index, thumbnail_folder_listing, atomic_write_text
 from .thumbnail_model import ThumbnailListModel, ThumbnailItemDelegate, ThumbnailCardDelegate, CARD_TITLE_HEIGHT, CARD_FRAME_PADDING, lora_name_key, thumbnail_paths_equal, entry_lost_loras
 from .thumbnail_workers import ThumbnailLoadSignals, ThumbnailLoadTask, EntryContentLoadSignals, EntryContentLoadTask, PreviewLoadSignals, PreviewLoadTask, cover_crop
 from .tag_editor import FlowLayout, TagChip, TagEditorWidget
@@ -2879,7 +2879,8 @@ class MainWindow(QMainWindow):
                 key = lora_name_key(name)
                 if key:
                     referenced.add(key)
-        lost = self._compute_lost_lora_names(referenced, index) if roots else set()
+        # 設定済みの探索先が空のときは未検出を欠損と断定できない。
+        lost = self._compute_lost_lora_names(referenced, index) if roots and index else set()
         changed = lost != self._lost_lora_names
         self._lost_lora_names.clear()
         self._lost_lora_names.update(lost)
@@ -3024,9 +3025,10 @@ class MainWindow(QMainWindow):
         # （`_refresh_lora_weight_index` と同じ理由）
         self._lora_base_model_map.clear()
         self._lora_base_model_map.update(mapping)
-        lost_changed = lost != self._lost_lora_names
-        self._lost_lora_names.clear()
-        self._lost_lora_names.update(lost)
+        # 非同期走査中にカードが編集・追加される可能性があるため、開始時の
+        # referenced 集合から作られた lost は採用せず、現在のカード一覧で再計算する。
+        self._refresh_lora_weight_index()
+        lost_changed = False
         self._repopulate_model_filter_combo()
         self.card_view.viewport().update()
         if lost_changed:
@@ -3460,7 +3462,7 @@ class MainWindow(QMainWindow):
             return
         result = self._ask_yes_no(
             "フォルダ削除",
-            f"以下のフォルダを削除しますか？\n\n{folder_key}\n\n配下の wildcard と thumbnail もすべて削除されます。",
+            f"以下のフォルダをゴミ箱に移動しますか？\n\n{folder_key}\n\n配下の wildcard と thumbnail もフォルダごとゴミ箱に移動されます。",
             default_button=QMessageBox.No,
         )
         if result != QMessageBox.Yes:
@@ -3470,7 +3472,7 @@ class MainWindow(QMainWindow):
             self.current_folder_prefix = ""
             self.rescan_library()
             self.statusBar().showMessage(
-                f"フォルダを削除しました: wildcard={stats['wildcards']} thumbnail={stats['thumbnails']}",
+                f"フォルダをゴミ箱に移動しました: wildcard={stats['wildcards']} thumbnail={stats['thumbnails']}",
                 6000,
             )
         except Exception as exc:
@@ -3515,12 +3517,15 @@ class MainWindow(QMainWindow):
             src_txt = Path(entry.abs_path)
             src_sidecar = sidecar_metadata_path(src_txt)
             src_thumb = Path(entry.thumbnail_path) if entry.thumbnail_path else None
+            thumb_root = Path(self.settings.thumbnail_root)
+            gallery_names = build_thumbnail_gallery_index(
+                thumbnail_folder_listing(thumb_root, entry.rel_path)
+            ).get(old_name, [])
+            gallery_sources = [src_thumb.parent / name for name in gallery_names] if src_thumb else []
 
             new_txt = src_txt.with_stem(new_name)
             new_sidecar = sidecar_metadata_path(new_txt)
-            # Preserve the full suffix pattern (e.g. .preview.png)
-            thumb_suffix = src_thumb.name[len(src_thumb.stem):]
-            new_thumb = src_thumb.parent / f"{new_name}{thumb_suffix}" if src_thumb else None
+            gallery_targets = [path.with_name(new_name + path.name[len(old_name):]) for path in gallery_sources]
 
             if new_txt.exists() and new_txt != src_txt:
                 QMessageBox.warning(self, "名前変更エラー", f"同名のファイルが既に存在します:\n{new_txt.name}")
@@ -3528,15 +3533,22 @@ class MainWindow(QMainWindow):
             if new_sidecar.exists() and new_sidecar != src_sidecar:
                 QMessageBox.warning(self, "名前変更エラー", f"同名のsidecarが既に存在します:\n{new_sidecar.name}")
                 return
-            if new_thumb and new_thumb.exists() and new_thumb != src_thumb:
-                QMessageBox.warning(self, "名前変更エラー", f"同名のサムネイルが既に存在します:\n{new_thumb.name}")
+            collisions = [target for target in gallery_targets if target.exists() and target not in gallery_sources]
+            if collisions:
+                QMessageBox.warning(self, "名前変更エラー", f"同名のサムネイルが既に存在します:\n{collisions[0].name}")
                 return
 
             src_txt.rename(new_txt)
             if src_sidecar.exists():
                 src_sidecar.rename(new_sidecar)
-            if src_thumb and src_thumb.exists():
-                src_thumb.rename(new_thumb)
+            for source, target in zip(gallery_sources, gallery_targets):
+                if source.exists():
+                    source.rename(target)
+
+            if entry.abs_path in self.favorite_paths:
+                self.favorite_paths.discard(entry.abs_path)
+                self.favorite_paths.add(str(new_txt))
+                self._save_favorites()
 
             self.repo.delete_entry(entry.abs_path)
             self.repo.refresh_entry(self.settings, new_txt)
@@ -3607,8 +3619,11 @@ class MainWindow(QMainWindow):
             sidecar_path = sidecar_metadata_path(txt_path)
             thumb_path = Path(entry.thumbnail_path) if entry.thumbnail_path else None
             paths = [txt_path, sidecar_path]
-            if thumb_path is not None:
-                paths.append(thumb_path)
+            gallery_names = build_thumbnail_gallery_index(
+                thumbnail_folder_listing(Path(self.settings.thumbnail_root), entry.rel_path)
+            ).get(entry.stem, [])
+            thumb_dir = Path(self.settings.thumbnail_root) / Path(entry.rel_path).parent
+            paths.extend(thumb_dir / name for name in gallery_names)
             entry_errors: list[str] = []
             for path in paths:
                 if path is None or not path.exists():
@@ -4196,6 +4211,7 @@ class MainWindow(QMainWindow):
         self.current_entry = updated
         self._set_edit_mode(False)
         self._rebuild_entry_indexes()
+        self._refresh_lora_weight_index()
 
         self.filter_timer.stop()
 
@@ -4286,8 +4302,7 @@ class MainWindow(QMainWindow):
         """お気に入りパスのセットを favorites.json に保存する。"""
         try:
             self.favorites_file.parent.mkdir(parents=True, exist_ok=True)
-            with self.favorites_file.open("w", encoding="utf-8") as f:
-                json.dump(sorted(self.favorite_paths), f, ensure_ascii=False, indent=2)
+            atomic_write_text(self.favorites_file, json.dumps(sorted(self.favorite_paths), ensure_ascii=False, indent=2))
         except Exception as e:
             log.warning("お気に入りの保存に失敗しました: %s", e)
 
@@ -4952,14 +4967,26 @@ class MainWindow(QMainWindow):
             (self.unmade_scan_worker, self.unmade_scan_thread),
         )
         for worker, thread in worker_threads:
-            self._cancel_and_wait_worker(worker, thread)
+            if not self._cancel_and_wait_worker(worker, thread, timeout_ms=5000):
+                self._show_error("終了待ち", "ワーカーの終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
+                event.ignore()
+                return
         # Let outstanding thumbnail/content jobs finish cleanly so they do not
         # emit into deleted QObject signal sources during shutdown.
         self._api_monitor.stop()
-        self._api_monitor.wait()
-        QThreadPool.globalInstance().waitForDone()
+        if not self._api_monitor.wait(5000):
+            self._show_error("終了待ち", "API監視の終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
+            event.ignore()
+            return
+        if not QThreadPool.globalInstance().waitForDone(5000):
+            self._show_error("終了待ち", "バックグラウンド処理の終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
+            event.ignore()
+            return
         for thread in (self.cached_load_thread, self.thumbnail_generation_thread):
-            self._cancel_and_wait_worker(None, thread)
+            if not self._cancel_and_wait_worker(None, thread, timeout_ms=5000):
+                self._show_error("終了待ち", "サムネイル処理の終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
+                event.ignore()
+                return
         self._stop_thumbnail_loading_feedback()
         self._cleanup_wildcard_preview_thumbnails()
         normal = self.normalGeometry()
@@ -4978,10 +5005,12 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     @staticmethod
-    def _cancel_and_wait_worker(worker, thread) -> None:
+    def _cancel_and_wait_worker(worker, thread, timeout_ms: int = 5000) -> bool:
         if worker is not None and callable(getattr(worker, "cancel", None)):
             worker.cancel()
         if thread is not None and thread.isRunning():
             thread.quit()
-            thread.wait()
+            if not thread.wait(timeout_ms):
+                return False
+        return True
 

@@ -5,6 +5,8 @@ import io
 import json
 import logging
 import random
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -211,7 +213,10 @@ class ThumbnailApiClient:
 
         destination = ensure_thumbnail_destination(Path(settings.thumbnail_root), entry.rel_path)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        image.save(destination, "WEBP", quality=82, method=6)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{destination.stem}.", suffix=".webp.tmp", dir=destination.parent)
+        os.close(fd)
+        image.save(temp_name, "WEBP", quality=82, method=6)
+        os.replace(temp_name, destination)
         return destination
 
     @staticmethod
