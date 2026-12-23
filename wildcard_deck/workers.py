@@ -433,13 +433,15 @@ class MissingThumbnailBatchWorker(QObject):
     def __init__(self, db_path: Path, settings: AppSettings,
                  api: ThumbnailApiClient,
                  entries: list[WildcardEntry],
-                 use_random_wildcard: bool):
+                 use_random_wildcard: bool,
+                 lora_weight_names: set[str] | None = None):
         super().__init__()
         self.db_path = db_path
         self.settings = settings
         self.api = api
         self.entries = list(entries)
         self.use_random_wildcard = use_random_wildcard
+        self.lora_weight_names = lora_weight_names
         self._cancelled = False
 
     def cancel(self) -> None:

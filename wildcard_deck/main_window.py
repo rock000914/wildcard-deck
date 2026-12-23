@@ -1225,6 +1225,12 @@ class MainWindow(QMainWindow):
         self.lora_deselect_all.toggled.connect(self._on_lora_deselect_all)
         lora_header_layout.addWidget(self.lora_deselect_all)
         lora_container_layout.addLayout(lora_header_layout)
+        self.lora_filter_search = QLineEdit()
+        self.lora_filter_search.setObjectName("loraFilterSearch")
+        self.lora_filter_search.setPlaceholderText("LoRA名を絞り込み")
+        self.lora_filter_search.setClearButtonEnabled(True)
+        self.lora_filter_search.textChanged.connect(self._filter_lora_cloud)
+        lora_container_layout.addWidget(self.lora_filter_search)
         self.lora_cloud = QListWidget()
         self.lora_cloud.setObjectName("loraCloud")
         self.lora_cloud.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -1349,7 +1355,9 @@ class MainWindow(QMainWindow):
         self.lora_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.lora_list.customContextMenuRequested.connect(self._show_lora_context_menu)
         preview_layout.addWidget(self.lora_list)
-        right_content_layout.addWidget(preview_panel, 2)
+        # プレビュー欄は中身に必要な高さだけを使う。stretch を与えると、
+        # 縦長ウィンドウでLoRA欄の下に余白が集中して詳細パネルを押し広げる。
+        right_content_layout.addWidget(preview_panel)
 
         editor_panel = QFrame()
         editor_panel.setObjectName("detailEditorPanel")
@@ -3201,6 +3209,14 @@ class MainWindow(QMainWindow):
             item.setCheckState(Qt.Unchecked)
             item.setData(Qt.UserRole, name)
             self.lora_cloud.addItem(item)
+        self._filter_lora_cloud(self.lora_filter_search.text())
+
+    def _filter_lora_cloud(self, text: str) -> None:
+        query = text.strip().casefold()
+        for index in range(self.lora_cloud.count()):
+            item = self.lora_cloud.item(index)
+            name = str(item.data(Qt.UserRole) or "")
+            item.setHidden(bool(query) and query not in name.casefold())
 
     def _on_lora_deselect_all(self, checked: bool) -> None:
         state = Qt.Checked if not checked else Qt.Unchecked
@@ -4125,10 +4141,15 @@ class MainWindow(QMainWindow):
         if not item:
             return
         menu = QMenu(self)
+        copy_action = menu.addAction("LoRA名をコピー")
+        copy_action.triggered.connect(lambda _checked=False, name=item.text(): self._copy_lora_name(name))
         filter_action = menu.addAction("この LoRA で検索")
         action = menu.exec(self.lora_list.viewport().mapToGlobal(pos))
         if action == filter_action:
             self._check_lora_in_cloud(item.text())
+
+    def _copy_lora_name(self, name: str) -> None:
+        QApplication.clipboard().setText(name, QClipboard.Clipboard)
 
     def _open_in_explorer(self, entry: WildcardEntry) -> None:
         from .ui_utils import open_in_file_manager

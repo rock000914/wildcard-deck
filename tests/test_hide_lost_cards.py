@@ -463,6 +463,30 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
             self.assertIn("good present", prompts[-1])
             self.assertNotIn("only lost", prompts[-1])
 
+    def test_lora_context_menu_copies_clicked_name(self):
+        app_dir, window = self._make_window()
+        self.addCleanup(lambda: window.close() if window.isVisible() else None)
+        window._copy_lora_name("CopyTarget")
+        self.assertEqual(QApplication.clipboard().text(), "CopyTarget")
+
+    def test_lora_filter_search_hides_nonmatching_items(self):
+        _app_dir, window = self._make_window()
+        self.addCleanup(lambda: window.close() if window.isVisible() else None)
+        self.assertGreater(window.lora_cloud.count(), 1)
+
+        window.lora_filter_search.setText("Missing")
+        self.app.processEvents()
+        visible_names = [
+            window.lora_cloud.item(i).data(Qt.UserRole)
+            for i in range(window.lora_cloud.count())
+            if not window.lora_cloud.item(i).isHidden()
+        ]
+        self.assertEqual(visible_names, ["Missing"])
+
+        window.lora_filter_search.clear()
+        self.app.processEvents()
+        self.assertTrue(all(not window.lora_cloud.item(i).isHidden() for i in range(window.lora_cloud.count())))
+
 
 if __name__ == "__main__":
     unittest.main()
