@@ -18,8 +18,16 @@ from .models import AppSettings, WildcardEntry
 
 LORA_PATTERN = re.compile(r"<lora:([^:>]+)(?::[^>]+)?>", re.IGNORECASE)
 THUMBNAIL_EXTENSIONS = (".webp", ".png", ".jpg", ".jpeg")
-TEXT_ENCODINGS = ("utf-8", "utf-8-sig", "cp932")
+TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "cp932")
 _NATURAL_SPLIT = re.compile(r"(\d+)")
+
+
+class _ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
 
 
 def _safe_resolve(path: Path) -> str:
@@ -248,7 +256,7 @@ class WildcardRepository:
         journal_mode は永続設定なので初回のみで済む。その他の PRAGMA は
         接続スコープなので毎回設定する（H2 修正）。
         """
-        connection = sqlite3.connect(self.db_path)
+        connection = sqlite3.connect(self.db_path, factory=_ClosingConnection)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA synchronous = NORMAL")
@@ -366,6 +374,8 @@ class WildcardRepository:
         self._append_profile("scan_library: start")
 
         known_paths: set[str] = set()
+        failed_dirs: list[Path] = []
+        cancelled = False
         scanned = 0
         updated = 0
         index = 0
@@ -393,7 +403,13 @@ class WildcardRepository:
                 current_rows_by_dir.setdefault(parent, []).append(abs_p)
 
             walk_start = time.perf_counter()
-            for root, dirs, files in os.walk(library_root):
+            def _walk_error(error: OSError) -> None:
+                failed_dirs.append(Path(error.filename) if error.filename else library_root)
+                log.warning("Library scan skipped inaccessible path: %s", error.filename)
+
+            for root, dirs, files in os.walk(library_root, onerror=_walk_error):
+                if cancelled:
+                    break
                 # 【WinError 6 対策】_safe_resolve でラップ
                 root_res = _safe_resolve(Path(root))
                 # M11 修正: 読みにくい for/else + デッドコード (root = root) を整理。
@@ -418,6 +434,8 @@ class WildcardRepository:
                                 known_paths.add(p)
                         continue
                 for fname in files:
+                    if cancelled:
+                        break
                     if not fname.lower().endswith(".txt"):
                         continue
                     index += 1
@@ -455,7 +473,9 @@ class WildcardRepository:
                         scanned += 1
                         if progress:
                             if progress(index, 0, txt_path.name) is False:
-                                raise OperationCancelledError()
+                                cancelled = True
+                                dirs[:] = []
+                                break
                         continue
 
                     file_start = time.perf_counter()
@@ -468,15 +488,25 @@ class WildcardRepository:
                         self._append_profile(f"slow_file: {txt_path} build_upsert_time={file_elapsed:.3f}s")
                     if progress:
                         if progress(index, 0, txt_path.name) is False:
-                            raise OperationCancelledError()
+                            cancelled = True
+                            dirs[:] = []
+                            break
 
             walk_elapsed = time.perf_counter() - walk_start
             self._append_profile(f"scan_library: walk_elapsed={walk_elapsed:.3f}s files_indexed={index}")
 
-            stale_paths = set(current_rows) - known_paths
+            for failed_dir in failed_dirs:
+                failed_abs = _safe_resolve(failed_dir)
+                for old_path in current_rows:
+                    if old_path == failed_abs or old_path.startswith(failed_abs.rstrip("\\/") + os.sep):
+                        known_paths.add(old_path)
+
+            stale_paths = set(current_rows) - known_paths if not cancelled else set()
             if stale_paths:
                 con.executemany("DELETE FROM entries WHERE abs_path = ?", [(path,) for path in stale_paths])
 
+        if cancelled:
+            raise OperationCancelledError()
         total_elapsed = time.perf_counter() - profile_start
         self._append_profile(f"scan_library: finished scanned={scanned} updated={updated} deleted={len(set(current_rows) - known_paths)} total_elapsed={total_elapsed:.3f}s")
         return {"scanned": scanned, "updated": updated, "deleted": len(set(current_rows) - known_paths)}
@@ -531,8 +561,14 @@ class WildcardRepository:
             try:
                 sidecar_data = json.loads(sidecar_path.read_text(encoding="utf-8"))
                 if not isinstance(sidecar_data, dict):
-                    sidecar_data = {}
+                    raise ValueError("サイドカーの形式が不正です")
             except Exception:
+                backup = sidecar_path.with_name(sidecar_path.name + ".bak")
+                suffix = 1
+                while backup.exists():
+                    backup = sidecar_path.with_name(f"{sidecar_path.name}.bak.{suffix}")
+                    suffix += 1
+                os.replace(sidecar_path, backup)
                 sidecar_data = {}
         sidecar_data["custom_tags"] = sorted({tag.strip() for tag in custom_tags if tag.strip()})
         sidecar_data["is_favorite"] = entry.is_favorite

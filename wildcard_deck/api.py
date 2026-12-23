@@ -70,7 +70,7 @@ def friendly_api_error(exc: BaseException, settings: AppSettings | None = None) 
 
 class ThumbnailApiClient:
     def __init__(self) -> None:
-        self._random_wildcard_cache: dict[tuple[str, frozenset[str] | None], list[tuple[Path, str]]] = {}
+        self._random_wildcard_cache: dict[tuple[str, int, float, frozenset[str] | None], list[tuple[Path, str]]] = {}
 
     def test_connection(self, settings: AppSettings) -> None:
         """API が応答するか確認する。
@@ -272,14 +272,16 @@ class ThumbnailApiClient:
         if not candidates:
             return ""
         if lora_weight_names is not None:
-            cache_key = (str(root.resolve()), frozenset(lora_weight_names))
+            cache_files = list(root.glob("*.txt"))
+            max_mtime = max((path.stat().st_mtime_ns for path in cache_files), default=0)
+            cache_key = (str(root.resolve()), len(cache_files), max_mtime, frozenset(lora_weight_names))
             eligible = self._random_wildcard_cache.get(cache_key)
             if eligible is None:
                 eligible = []
                 total = lost = 0
                 for candidate in root.glob("*.txt"):
                     text = ""
-                    for encoding in ("utf-8", "utf-8-sig", "cp932"):
+                    for encoding in ("utf-8-sig", "utf-8", "cp932"):
                         try:
                             text = candidate.read_text(encoding=encoding)
                             break
@@ -307,7 +309,7 @@ class ThumbnailApiClient:
         chosen = random.choice(candidates)
         # M6 修正: repository._read_text_file と同じエンコーディングフォールバック
         content = ""
-        for encoding in ("utf-8", "utf-8-sig", "cp932"):
+        for encoding in ("utf-8-sig", "utf-8", "cp932"):
             try:
                 content = chosen.read_text(encoding=encoding)
                 break

@@ -314,9 +314,9 @@ class RescanWorker(QObject):
             _PROGRESS_INTERVAL = 50
             _last_emitted: list[int] = [-1]
 
-            def _progress(i: int, total: int, name: str) -> None:
+            def _progress(i: int, total: int, name: str) -> bool | None:
                 if self._cancelled:
-                    raise OperationCancelledError()
+                    return False
                 if (i == 1 or i == total or (i - _last_emitted[0]) >= _PROGRESS_INTERVAL):
                     _last_emitted[0] = i
                     self.progress.emit(i, total, name)
@@ -404,6 +404,7 @@ class ApiMonitorWorker(QThread):
         self._running = False
 
     def run(self) -> None:
+        last_state = None
         while self._running:
             settings = self._get_settings()
             try:
@@ -414,9 +415,12 @@ class ApiMonitorWorker(QThread):
                     log.debug("Failed to check generation state", exc_info=True)
                     generating = False
                 self.state_changed.emit("generating" if generating else "connected")
+                last_state = "connected"
             except Exception:
-                log.debug("API connection check failed", exc_info=True)
+                if last_state != "off":
+                    log.warning("API connection check failed; monitor is now offline")
                 self.state_changed.emit("off")
+                last_state = "off"
             slept = 0
             while slept < self.POLL_INTERVAL_MS and self._running:
                 self.msleep(100)

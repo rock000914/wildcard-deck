@@ -2844,7 +2844,7 @@ class MainWindow(QMainWindow):
                     cm_infos.append(path)
                 elif low.endswith(".civitai.info"):
                     civitai_infos.append(path)
-                elif low.endswith((".safetensors", ".ckpt", ".pt", ".bin")):
+                elif low.endswith(".safetensors"):
                     weights.setdefault(lora_name_key(path.stem), path)
         return weights, cm_infos, civitai_infos
 
@@ -4187,7 +4187,9 @@ class MainWindow(QMainWindow):
             return False
         try:
             content = self.editor.toPlainText().strip()
-            updated = self.repo.save_entry(self.settings, self.current_entry, content, [])
+            updated = self.repo.save_entry(
+                self.settings, self.current_entry, content, list(self.current_entry.custom_tags or [])
+            )
             self._content_load_cache.pop(updated.abs_path, None)
             self._replace_entry(updated)
             self.statusBar().showMessage("保存しました", 4000)
@@ -4222,6 +4224,7 @@ class MainWindow(QMainWindow):
 
         # 3) キャッシュをクリア（保護パス機構により直前の set_icon_directly は保護される）
         self.list_model.clear_cache_for_path(updated.rel_path)
+        self.list_model.reset_variant(updated.rel_path)
 
         # 4) 生成直後のサムネイルを同期的に読み込んでキャッシュへ格納。
         #    非同期パイプラインを待たず即座にカードが新しい画像を表示する。

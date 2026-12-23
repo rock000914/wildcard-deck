@@ -34,6 +34,70 @@ from wildcard_deck import i18n
 
 
 class HideLostCardsTests(unittest.TestCase):
+    def test_scan_cancel_keeps_existing_rows(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_scan_cancel_"))
+        settings = AppSettings.default(app_dir)
+        root = Path(settings.library_root)
+        root.mkdir(parents=True)
+        for index in range(4):
+            (root / f"card{index}.txt").write_text(f"prompt {index}", encoding="utf-8")
+        repo = WildcardRepository(app_dir / "db.sqlite")
+        repo.scan_library(settings)
+        with self.assertRaises(Exception):
+            repo.scan_library(settings, progress=lambda *_args: False)
+        self.assertEqual(len(repo.load_entries(settings)), 4)
+
+    def test_random_wildcard_cache_refreshes_when_folder_changes(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_cache_refresh_"))
+        root = app_dir / "wildcards"
+        root.mkdir()
+        (root / "first.txt").write_text("first", encoding="utf-8")
+        api = ThumbnailApiClient()
+        api._pick_random_wildcard(str(root), "", set())
+        self.assertEqual(len(api._random_wildcard_cache), 1)
+        (root / "second.txt").write_text("second", encoding="utf-8")
+        api._pick_random_wildcard(str(root), "", set())
+        self.assertEqual(len(api._random_wildcard_cache), 2)
+
+    def test_bom_text_load_drops_bom_and_only_safetensors_count_as_lora(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_bom_lora_ext_"))
+        settings = AppSettings.default(app_dir)
+        card = Path(settings.library_root) / "bom.txt"
+        card.parent.mkdir(parents=True)
+        card.write_text("\ufefffirst prompt", encoding="utf-8")
+        repo = WildcardRepository(app_dir / "db.sqlite")
+        self.assertEqual(repo.load_entry_content(card).splitlines()[0], "first prompt")
+        root = app_dir / "weights"
+        root.mkdir()
+        (root / "only.ckpt").write_bytes(b"")
+        index, _cm, _info = MainWindow._walk_lora_files([root])
+        self.assertEqual(index, {})
+        (root / "only.safetensors").write_bytes(b"")
+        index, _cm, _info = MainWindow._walk_lora_files([root])
+        self.assertIn("only", index)
+
+    def test_corrupt_sidecar_is_backed_up_and_custom_tags_survive_save(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_sidecar_backup_"))
+        settings = AppSettings.default(app_dir)
+        card = Path(settings.library_root) / "tagged.txt"
+        card.parent.mkdir(parents=True)
+        card.write_text("body", encoding="utf-8")
+        repo = WildcardRepository(app_dir / "db.sqlite")
+        entry = repo.refresh_entry(settings, card)
+        sidecar = card.with_suffix(card.suffix + ".wcm.json")
+        sidecar.write_text("{broken", encoding="utf-8")
+        repo.save_entry(settings, entry, "edited", ["tagA", "tagB"])
+        self.assertTrue(Path(str(sidecar) + ".bak").exists())
+        self.assertEqual(json.loads(sidecar.read_text(encoding="utf-8"))["custom_tags"], ["tagA", "tagB"])
+
+    def test_sqlite_context_closes_connection(self):
+        app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_db_close_"))
+        repo = WildcardRepository(app_dir / "db.sqlite")
+        with repo._connect() as connection:
+            connection.execute("SELECT 1")
+        with self.assertRaises(Exception):
+            connection.execute("SELECT 1")
+
     def test_corrupt_config_is_retained_and_defaults_load(self):
         app_dir = Path(tempfile.mkdtemp(prefix="wildcard_deck_corrupt_config_"))
         config = app_dir / "config.json"
@@ -594,6 +658,14 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
         self.assertIn(str(renamed), window.favorite_paths)
         self.assertTrue((thumb_root / "renamed.g2.webp").exists())
         self.assertFalse((thumb_root / "favorite.g2.webp").exists())
+
+    def test_replacing_thumbnail_resets_gallery_variant(self):
+        _app_dir, window = self._make_window()
+        self.addCleanup(lambda: window.close() if window.isVisible() else None)
+        entry = next(e for e in window.entries if e.stem == "real")
+        window.list_model.variant_index[entry.rel_path] = 2
+        window._replace_entry(entry)
+        self.assertNotIn(entry.rel_path, window.list_model.variant_index)
 
     def test_lora_filter_search_hides_nonmatching_items(self):
         _app_dir, window = self._make_window()
