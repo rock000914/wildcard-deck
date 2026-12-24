@@ -351,6 +351,53 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
     def _stems(self, window):
         return [Path(entry.abs_path).stem for entry in window.filtered_entries]
 
+    def test_multi_delete_defaults_to_no_and_is_copy_safe(self):
+        app_dir, window = self._make_window()
+        self.addCleanup(lambda: window.close() if window.isVisible() else None)
+        entry = window.entries[0]
+        calls = []
+        window._ask_yes_no = lambda *args, **kwargs: calls.append(kwargs) or QMessageBox.No
+
+        window._delete_selected_cards(entries=[entry])
+
+        self.assertEqual(calls[0].get("default_button"), QMessageBox.No)
+        self.assertTrue(Path(entry.abs_path).exists())
+
+    def test_lost_hidden_count_is_kept_in_status_line(self):
+        _app_dir, window = self._make_window(hide=True)
+        self.addCleanup(lambda: window.close() if window.isVisible() else None)
+        window._lost_lora_names = {"missing"}
+
+        window._set_result_count_label(len(window.filtered_entries))
+
+        self.assertIn("LOST非表示:4件", window.statusBar().currentMessage())
+
+    def test_integrity_report_menu_uses_read_only_dialog(self):
+        from unittest.mock import patch
+        app_dir, window = self._make_window()
+        self.addCleanup(lambda: window.close() if window.isVisible() else None)
+        report = {
+            "disk_card_count": len(window.entries), "db_card_count": len(window.entries),
+            "missing_db_cards": [], "unindexed_cards": [], "orphan_thumbnails": [],
+            "missing_sidecars": [], "missing_favorites": [],
+        }
+        with patch("wildcard_deck.main_window.collect_integrity_report", return_value=report) as collect, \
+             patch("wildcard_deck.main_window.QDialog.exec", return_value=0):
+            window.action_integrity_report.trigger()
+        collect.assert_called_once()
+        self.assertEqual(Path(window.settings.library_root).parent, app_dir / "library")
+
+    def test_startup_integrity_check_runs_once_and_reports_clean_state(self):
+        _app_dir, window = self._make_window()
+        self.addCleanup(lambda: window.close() if window.isVisible() else None)
+
+        window._run_startup_integrity_check()
+        message = window.statusBar().currentMessage()
+        window._run_startup_integrity_check()
+
+        self.assertIn("起動時の整合性確認: 問題ありません", message)
+        self.assertEqual(window.statusBar().currentMessage(), message)
+
     def _item(self, window, key):
         item = window._find_folder_item(key)
         self.assertIsNotNone(item, key)
@@ -557,6 +604,8 @@ class GuiHideLostAcceptanceTests(unittest.TestCase):
 
         app_dir, window = self._make_window()
         self.addCleanup(lambda: window.close() if window.isVisible() else None)
+        # 起動確認は本テスト対象外。実APIを使わず、利用可能なサービスとして事前確認を通す。
+        window._ensure_generation_service_ready = lambda: True
         external = app_dir / "external_wildcards"
         external.mkdir()
         (external / "lost_candidate.txt").write_text("<lora:Missing:1>, must never appear", encoding="utf-8")

@@ -5,6 +5,36 @@
 All notable changes to Wildcard Deck are summarized here.
 The full development notes — including implementation details and verification results — are preserved in Japanese in [README.ja.md](README.ja.md).
 
+## Unreleased — 生成サービス起動と整合性確認
+
+- サムネイル生成前にAPIの応答を確認し、未起動時は設定したコマンド・作業フォルダ・引数で起動して待機する機能を追加。待機中のキャンセル、時間制限、起動失敗表示に対応。起動したプロセスは既定で終了せず、終了設定を有効にした場合も本アプリが起動したプロセスだけを対象にする。
+- 複数選択・不足分一括・新規カードのプレビュー生成では、バッチ開始時に接続確認を一度だけ行う。
+- 複数カード削除の既定ボタンを「いいえ」に統一。LOST非表示件数をステータスバーに表示し、起動時に設定JSON・カード件数・お気に入りの整合性を確認する。
+- 読み取り専用の孤児ファイル・整合性レポートを追加。カードとDBの差、孤児サムネイル、sidecar欠落、存在しないお気に入りを一覧表示する。
+- 確認: 全unittest 42件、起動系チェック、LoRAコピー確認9件、お気に入り確認1件が成功。実サービス接続と実データでの画面確認は未実施。
+- 制限: 標準ComfyUIのAPI生成には未対応。現行の画像生成要求はStable Diffusion WebUI互換の `/sdapi/v1/txt2img` を使用する。
+
+## Unreleased — 第2回改善（A2 / A4 / A5 / B1 / B7 / C6 / C8）
+
+- A2: 状態表示の言語と用語を統一（「サムネ生成」→「サムネイル生成」、「リネームエラー」→「名前変更エラー」、「Generating thumbnail...」→「サムネイルを生成中...」、「Copied」→「コピーしました」、再読込・取り込み完了のステータスを日本語表記に）。新規キーを en / ko / zh カタログへ追加。
+- A4: 生成ごとの「ランダムワイルドカードを使用しますか？」確認を廃止。合成可否は設定 `thumbnail_random_wildcard` のみで決め、設定ダイアログにON/OFFチェックボックスを追加して二重管理を解消。
+- A5: ファイル監視による自動再スキャンの進捗をモーダルダイアログからステータスバー表示へ変更（手動再読込は従来のダイアログのまま）。
+- B1: テキスト読み込みを `repository.read_text_file`（utf-8-sig → utf-8 → cp932）へ一本化し、`api.py` の重複ループ3箇所を置換。
+- B7: 引数解析 `_pi` / `_pf` を `ui_utils.parse_int` / `parse_float` へ共通化（`main_window.py` 2箇所・`settings_dialog.py` 1箇所）。
+- C6: 検索履歴を直近10件で保存（新規順・重複は先頭へ移動、空欄は記録しない）。保存先は `ui_state.json` のみとし、検索欄の補完候補として表示。記録タイミングは検索確定時（Enter・フォーカス外れ）とタグ検索時。
+- C8: 一括サムネイル生成（不足分一括・複数選択）にドライランを追加。送信予定プロンプトの先頭20件（生成プロンプト接頭辞を含む。ランダム合成分は含まない）を表示し、既定ボタン「いいえ」で確認してから実行する。
+- 確認: 全unittest 55件（新規 `tests/test_round2_improvements.py` 13件を含む）が成功。GUI確認は `QT_QPA_PLATFORM=offscreen`＋一時データで実施し、実カード・サムネイル・DB・設定は変更していない。実サービス接続での画面確認は未実施。
+
+## Unreleased — 第3回改善（C3 / C4 / C7 / B3）
+
+- B3: `AppSettings` の保存先分類をフィールドメタデータ（`metadata={"store": "ui"}`）へ統一。`SettingsStore` の除外リストと `UIStateStore` のキー一覧をメタデータから導出。設定ダイアログの手書き再構築（`build_settings` / `_candidate_settings`）を `dataclasses.replace` ベースの共通構築へ置換し、未編集項目は保持されるようにした。二重書きされていた `sort_key` / `sort_order` / `lora_sort_mode` は ui_state のみへ寄せる（読み込み互換は維持）。
+- C3前提（F-09残存修正）: LoRAフォルダが存在するが重み0件、または走査に失敗した場合は判定不能としてLOST空にする（コピー検査・抽選候補集合・非同期スナップショット・走査失敗の全経路）。
+- C3: 「LOSTカードだけを表示」（Ctrl+5、セッション内のみ・非表示トグルと排他）を表示メニューへ追加。フォルダ件数・ステータス表示も連動。
+- C3: 「LOST参照LoRA名を置換…」を追加。旧名を選択し新名を入力すると、対象カードと置換件数・先頭20件のドライラン（既定「いいえ」）を表示してから実行する。置換は `<lora:旧名:重み>` の重みと表記を保持し完全一致のみ（`<lyco:…>` は対象外）。カード毎に再読込して件数が変わっていたらスキップし、成功／失敗／スキップを報告する。全体ロールバックはしない。
+- C4: サムネイルの上書き前に前世代を1世代だけ退避する（`{thumbnail_root}/_thumb_backup/` 配下の `.bak`。ギャラリーには混ざらない）。退避に失敗した場合は上書きを中止する。カードの移動・名前変更・削除時は退避も追随／ゴミ箱へ移す。「前回のサムネイルに戻す…」（ツールメニュー・右クリック）で確認のうえ1段階だけ復元し、退避はゴミ箱へ移す。
+- C7: 生成バッチの中断時に残キューを保持し、「サムネイル生成を再開」から続きを実行できるようにした（不足分一括・複数選択の両方。複数選択には中断アクションも追加）。不足分ワーカーはキャンセル時に未着手分を通知する。再開時はドライラン確認と生成サービス確認を再実行する。保持はセッション内のみ（アプリ終了を跨がない）。
+- 確認: 全unittest 71件（新規 `tests/test_round3_improvements.py` 16件を含む）が成功。GUI確認は `QT_QPA_PLATFORM=offscreen`＋一時データで実施し、実カード・サムネイル・DB・設定は変更していない。実サービス接続での画面確認は未実施。
+
 ## Unreleased — Standalone Wildcard Deck body
 
 - Added a LOST-card visibility toggle and excluded LOST cards from random generation and thumbnail composition candidates.

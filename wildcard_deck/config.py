@@ -3,10 +3,15 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from pathlib import Path
 
 from .models import AppSettings
+
+
+def _ui_field_names() -> tuple[str, ...]:
+    """B3: UI状態として ui_state.json へ保存するフィールド名（metadata={"store": "ui"}）。"""
+    return tuple(f.name for f in fields(AppSettings) if f.metadata.get("store") == "ui")
 
 
 def _atomic_json_write(path: Path, data: dict) -> None:
@@ -66,17 +71,8 @@ class SettingsStore:
     def save(self, settings: AppSettings) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         data = asdict(settings)
-        for key in (
-                "window_width",
-                "window_height",
-                "window_maximized",
-                "splitter_sizes",
-                "left_split_sizes",
-                "last_folder",
-                "sort_mode",
-                "thumbnail_size",
-                "hide_lost_cards",
-        ):
+        # B3: UI状態フィールドは設定ファイルへ書かない（models.py の metadata が正）
+        for key in _ui_field_names():
             data.pop(key, None)
         _atomic_json_write(self.path, data)
 
@@ -98,18 +94,9 @@ class UIStateStore:
 
     def save(self, settings: AppSettings) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = {
-            "window_width": settings.window_width,
-            "window_height": settings.window_height,
-            "window_maximized": settings.window_maximized,
-            "splitter_sizes": settings.splitter_sizes,
-            "left_split_sizes": settings.left_split_sizes,
-            "last_folder": settings.last_folder,
-            "sort_mode": settings.sort_mode,
-            "sort_key": settings.sort_key,
-            "sort_order": settings.sort_order,
-            "thumbnail_size": settings.thumbnail_size,
-            "hide_lost_cards": settings.hide_lost_cards,
-            "lora_sort_mode": settings.lora_sort_mode,
-        }
+        # B3: UI状態フィールドのみを metadata から集める（list はコピーする）
+        data = {}
+        for name in _ui_field_names():
+            value = getattr(settings, name)
+            data[name] = list(value) if isinstance(value, list) else value
         _atomic_json_write(self.path, data)

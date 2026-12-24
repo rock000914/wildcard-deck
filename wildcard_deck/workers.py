@@ -432,7 +432,8 @@ class MissingThumbnailBatchWorker(QObject):
     item_finished = Signal(object)
     item_failed = Signal(str, str)
     finished = Signal(int, int)
-    cancelled = Signal()
+    # C7: cancelled には未着手分のエントリ一覧を載せて再開できるようにする
+    cancelled = Signal(list)
 
     def __init__(self, db_path: Path, settings: AppSettings,
                  api: ThumbnailApiClient,
@@ -455,12 +456,16 @@ class MissingThumbnailBatchWorker(QObject):
     def run(self) -> None:
         total = len(self.entries)
         done = 0
+        remaining: list[WildcardEntry] = list(self.entries)
         worker_settings = _copy.copy(self.settings)
         worker_settings.thumbnail_random_wildcard = self.use_random_wildcard
-        for index, entry in enumerate(self.entries, start=1):
+        for index, entry in enumerate(self.entries):
             if self._cancelled:
+                # C7: 開始前のチェックで止まった1件も含めて未着手分を残す
+                remaining = list(self.entries[index:])
                 break
-            self.progress.emit(index, total, entry.name)
+            remaining = list(self.entries[index + 1:])
+            self.progress.emit(index + 1, total, entry.name)
             try:
                 self.api.generate_thumbnail(worker_settings, entry, self.lora_weight_names)
                 repo = WildcardRepository(self.db_path)
@@ -469,7 +474,9 @@ class MissingThumbnailBatchWorker(QObject):
                 self.item_finished.emit(refreshed)
             except Exception as exc:
                 self.item_failed.emit(entry.abs_path, friendly_api_error(exc, self.settings))
+        else:
+            remaining = []
         if self._cancelled:
-            self.cancelled.emit()
+            self.cancelled.emit(remaining)
         else:
             self.finished.emit(done, total)

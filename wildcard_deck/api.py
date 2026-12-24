@@ -7,6 +7,7 @@ import logging
 import random
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,8 @@ from PIL import Image
 from .models import AppSettings, WildcardEntry
 from .repository import ensure_thumbnail_destination
 from .repository import extract_lora_names
+from .repository import backup_existing_thumbnail, thumbnail_backup_destination
+from .repository import read_text_file
 from .thumbnail_model import lora_names_missing_weights
 
 
@@ -90,13 +93,28 @@ class ThumbnailApiClient:
                 f"API 応答が JSON ではありません (Content-Type: {content_type or 'unknown'})。"
                 " API ベースURL が sd-webui のものか確認してください。"
             )
-        # 念のため JSON パースできるか検証
         try:
             data = response.json()
         except Exception as exc:
             raise ValueError(f"API 応答を JSON としてパースできません: {exc}") from exc
         if not isinstance(data, dict):
             raise ValueError("API 応答が JSON object ではありません。")
+
+    def is_generation_api_available(self, settings: AppSettings) -> bool:
+        """Forge/A1111互換APIまたはComfyUIのread-only endpointで起動状態を確認する。"""
+        base = settings.api_base_url.rstrip("/")
+        deadline = time.monotonic() + max(0.2, min(2.0, float(settings.api_timeout_sec)))
+        for endpoint in ("/sdapi/v1/options", "/system_stats", "/queue"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                response = requests.get(f"{base}{endpoint}", timeout=remaining)
+                if response.ok:
+                    return True
+            except requests.RequestException:
+                continue
+        return False
 
     def check_progress(self, settings: AppSettings) -> dict[str, Any]:
         response = requests.get(
@@ -158,13 +176,7 @@ class ThumbnailApiClient:
                            lora_weight_names: set[str] | None = None) -> Path:
         content = entry.content
         if not content.strip():
-            path = Path(entry.abs_path)
-            for encoding in ("utf-8-sig", "cp932", "utf-8"):
-                try:
-                    content = path.read_text(encoding=encoding)
-                    break
-                except UnicodeDecodeError:
-                    continue
+            content = read_text_file(Path(entry.abs_path))
         body = self._pick_prompt(content)
         if not body.strip():
             raise ValueError(f"サムネイル生成対象の本文が空です: {entry.abs_path}")
@@ -215,8 +227,26 @@ class ThumbnailApiClient:
         destination.parent.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(prefix=f".{destination.stem}.", suffix=".webp.tmp", dir=destination.parent)
         os.close(fd)
-        image.save(temp_name, "WEBP", quality=82, method=6)
-        os.replace(temp_name, destination)
+        try:
+            image.save(temp_name, "WEBP", quality=82, method=6)
+            # C4: 上書き前に前世代を退避する（新規カードのプレビュー用一時パスは対象外）
+            if "_preview_thumbs" not in Path(entry.rel_path).parts:
+                try:
+                    backup_existing_thumbnail(
+                        destination,
+                        thumbnail_backup_destination(Path(settings.thumbnail_root), entry.rel_path),
+                    )
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"前回のサムネイルを退避できなかったため上書きを中止しました: {exc}"
+                    ) from exc
+            os.replace(temp_name, destination)
+        except Exception:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
         return destination
 
     @staticmethod
@@ -280,15 +310,7 @@ class ThumbnailApiClient:
                 eligible = []
                 total = lost = 0
                 for candidate in root.glob("*.txt"):
-                    text = ""
-                    for encoding in ("utf-8-sig", "utf-8", "cp932"):
-                        try:
-                            text = candidate.read_text(encoding=encoding)
-                            break
-                        except UnicodeDecodeError:
-                            continue
-                    else:
-                        text = candidate.read_text(encoding="utf-8", errors="replace")
+                    text = read_text_file(candidate)
                     prompt = self._pick_prompt(text)
                     if not prompt:
                         continue
@@ -307,16 +329,8 @@ class ThumbnailApiClient:
                 return ""
             return random.choice(eligible)[1]
         chosen = random.choice(candidates)
-        # M6 修正: repository._read_text_file と同じエンコーディングフォールバック
-        content = ""
-        for encoding in ("utf-8-sig", "utf-8", "cp932"):
-            try:
-                content = chosen.read_text(encoding=encoding)
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            content = chosen.read_text(encoding="utf-8", errors="replace")
+        # M6/B1: repository.read_text_file へ一本化
+        content = read_text_file(chosen)
         for line in content.splitlines():
             line = line.strip()
             if line and not line.startswith("#"):

@@ -14,6 +14,11 @@ class AppSettings:
     ui_language: str = "ja"
     api_base_url: str = "http://127.0.0.1:7860"
     api_timeout_sec: int = 120
+    generation_start_command: str = ""
+    generation_start_working_dir: str = ""
+    generation_start_arguments: str = ""
+    generation_start_timeout_sec: int = 180
+    generation_stop_after_generation: bool = False
     generation_prompt_prefix: str = ""
     generation_negative_prompt: str = ""
     generation_width: int = 512
@@ -25,8 +30,9 @@ class AppSettings:
     thumbnail_random_wildcard: bool = False
     thumbnail_random_wildcard_root: str = ""
     include_lora_on_copy: bool = True
-    thumbnail_size: int = 260
-    hide_lost_cards: bool = False
+    # B3: 保存先はフィールドの metadata={"store": "ui"} で宣言する（config.py がこれを参照）
+    thumbnail_size: int = field(default=260, metadata={"store": "ui"})
+    hide_lost_cards: bool = field(default=False, metadata={"store": "ui"})
     random_output_root: str = ""
     random_save_mode: str = "date_folder"
     random_concept_root: str = ""
@@ -48,23 +54,25 @@ class AppSettings:
     random_checkpoint_name: str = ""
     generation_adetailer_enabled: bool = False
     random_adetailer_enabled: bool = False
-    window_width: int = 1780
-    window_height: int = 1040
-    window_maximized: bool = False
-    splitter_sizes: list[int] = field(default_factory=lambda: [260, 1020, 520])
+    window_width: int = field(default=1780, metadata={"store": "ui"})
+    window_height: int = field(default=1040, metadata={"store": "ui"})
+    window_maximized: bool = field(default=False, metadata={"store": "ui"})
+    splitter_sizes: list[int] = field(default_factory=lambda: [260, 1020, 520], metadata={"store": "ui"})
     # ツリーとLoRAフィルタの縦配分は折半。従来(420:880≈3:7)はLoRA側ばかり広く、ツリーが常に不足気味だった
-    left_split_sizes: list[int] = field(default_factory=lambda: [460, 460])
-    last_folder: str = ""
-    sort_mode: str = "name_asc"
-    sort_key: str = "name"
-    sort_order: str = "asc"
+    left_split_sizes: list[int] = field(default_factory=lambda: [460, 460], metadata={"store": "ui"})
+    last_folder: str = field(default="", metadata={"store": "ui"})
+    sort_mode: str = field(default="name_asc", metadata={"store": "ui"})
+    sort_key: str = field(default="name", metadata={"store": "ui"})
+    sort_order: str = field(default="asc", metadata={"store": "ui"})
     lora_root: str = ""
-    lora_sort_mode: str = "added_desc"
+    lora_sort_mode: str = field(default="added_desc", metadata={"store": "ui"})
     scroll_step: int = 30
     # 新規ワイルドカードダイアログで追加されたカスタムタブ（キャラクタータブ以外）の設定。
     # [{"name": "タブ名", "save_path": "/path/to/folder"}, ...]
     # アプリ再起動後もダイアログを開いたときに復元するため config.json に保存する。
     new_wildcard_custom_tabs: list[dict] = field(default_factory=list)
+    # 検索履歴（直近10件、新規順）。UI状態として ui_state.json へ保存する（config.json には書かない）
+    search_history: list[str] = field(default_factory=list, metadata={"store": "ui"})
 
     @classmethod
     def default(cls, app_dir: Path) -> "AppSettings":

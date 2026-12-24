@@ -22,6 +22,20 @@ TEXT_ENCODINGS = ("utf-8-sig", "utf-8", "cp932")
 _NATURAL_SPLIT = re.compile(r"(\d+)")
 
 
+def read_text_file(path: Path) -> str:
+    """テキストファイル読み込みの共通実装（B1）。
+
+    utf-8-sig → utf-8 → cp932 の順に試し、最後は置換文字で読み切る。
+    BOM は utf-8-sig 側で剥がれる。api.py 側の重複ループはこれへ一本化する。
+    """
+    for encoding in TEXT_ENCODINGS:
+        try:
+            return path.read_text(encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 class _ClosingConnection(sqlite3.Connection):
     def __exit__(self, exc_type, exc_value, traceback):
         try:
@@ -148,6 +162,48 @@ def extract_lora_names(text: str) -> list[str]:
     return [name for name in names if name]
 
 
+# C3: LoRA名一括置換用パターン。group1=接頭辞、group2=名前、group3=`:weight>`（そのまま保持）
+_LORA_REPLACE_PATTERN = re.compile(r"(<lora:)([^:>]+?)((?::[^>]+)?>)", re.IGNORECASE)
+_LORA_NAME_NOISE_RE = re.compile("[\ufeff\u200b\u200c\u200d\u2060\u200e\u200f]")
+
+
+def _lora_replace_key(raw: object) -> str:
+    """置換照合用の名前キー（thumbnail_model.lora_name_key と同じ正規化。循環import回避のため複写）。"""
+    return _LORA_NAME_NOISE_RE.sub("", str(raw or "")).strip().lower()
+
+
+def validate_lora_replacement_name(name: str) -> str:
+    """置換後のLoRA名を検証して返す。重み表記と区別できなくなる文字を含むものは拒否する。"""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        raise ValueError("置換後のLoRA名が空です。")
+    if any(char in cleaned for char in ":<>\n\r"):
+        raise ValueError("LoRA名には ':' '<' '>' 改行を含められません。")
+    return cleaned
+
+
+def replace_lora_name(text: str, old_name: str, new_name: str) -> tuple[str, int]:
+    """`<lora:old_name>`（重み付き含む）の名前だけを置換し、置換件数を返す。
+
+    照合は正規化キーでの完全一致のみ（末尾名一致は `sub/old` と `other/old` を
+    誤爆するため使わない）。`<lyco:...>` は対象外。
+    """
+    cleaned_new = validate_lora_replacement_name(new_name)
+    old_key = _lora_replace_key(old_name)
+    if not old_key:
+        raise ValueError("置換対象のLoRA名が空です。")
+    count = 0
+
+    def _repl(match: re.Match) -> str:
+        nonlocal count
+        if _lora_replace_key(match.group(2)) != old_key:
+            return match.group(0)
+        count += 1
+        return f"{match.group(1)}{cleaned_new}{match.group(3)}"
+
+    return _LORA_REPLACE_PATTERN.sub(_repl, text), count
+
+
 def ensure_thumbnail_destination(thumbnail_root: Path, rel_path: str) -> Path:
     """サムネイル生成時の保存先パスを返す。
 
@@ -157,6 +213,43 @@ def ensure_thumbnail_destination(thumbnail_root: Path, rel_path: str) -> Path:
     """
     rel = Path(rel_path)
     return thumbnail_root / rel.parent / f"{rel.stem}.preview.webp"
+
+
+# C4: サムネイル再生成前の退避（1世代のみ）。ギャラリー索引・孤児走査の外に置くため
+# 専用サブフォルダ＋`.bak` 拡張子にし、`.gN` スロットには混ぜない。
+THUMB_BACKUP_SUBDIR = "_thumb_backup"
+PREVIEW_THUMB_SUBDIR_NAME = "_preview_thumbs"
+
+
+def thumbnail_backup_destination(thumbnail_root: Path, rel_path: str) -> Path:
+    """カードの1枚目サムネイルの退避先を返す。"""
+    rel = Path(rel_path)
+    return thumbnail_root / THUMB_BACKUP_SUBDIR / rel.parent / f"{rel.stem}.preview.webp.bak"
+
+
+def backup_existing_thumbnail(destination: Path, backup_destination: Path) -> Path | None:
+    """既存サムネイルを退避先へコピーしてから原子的に置換する。存在しなければ None。
+
+    コピー中に落ちても前世代の退避が残るよう、退避先は一時ファイル経由で書く。
+    失敗時は例外を送出する（呼び出し側は上書きを中止して旧画像を守る）。
+    """
+    if not destination.exists():
+        return None
+    backup_destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{backup_destination.stem}.", suffix=".bak.tmp", dir=backup_destination.parent
+    )
+    os.close(fd)
+    try:
+        shutil.copy2(destination, temp_name)
+        os.replace(temp_name, backup_destination)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+    return backup_destination
 
 
 # 2枚目以降のサムネイル（カードをダブルクリックでめくる機能）のファイル名は
@@ -693,6 +786,14 @@ class WildcardRepository:
                 if source_image.exists():
                     shutil.move(str(source_image), str(destination_image))
 
+        # C4: サムネイル退避も移動先へ追随させる（取り残すと同名カード再作成時に誤って復元される）
+        src_backup = thumbnail_backup_destination(thumbnail_root, entry.rel_path)
+        if src_backup.exists():
+            new_rel = f"{clean_folder}/{src_txt.name}" if clean_folder else src_txt.name
+            dest_backup = thumbnail_backup_destination(thumbnail_root, new_rel)
+            dest_backup.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src_backup, dest_backup)
+
         self.delete_entry(entry.abs_path)
         return self.refresh_entry(settings, dest_txt)
 
@@ -1203,12 +1304,7 @@ class WildcardRepository:
         )
 
     def _read_text_file(self, path: Path) -> str:
-        for encoding in TEXT_ENCODINGS:
-            try:
-                return path.read_text(encoding=encoding)
-            except UnicodeDecodeError:
-                continue
-        return path.read_text(encoding="utf-8", errors="replace")
+        return read_text_file(path)
 
     def _load_sidecar_metadata(self, path: Path) -> tuple[list[str], bool]:
         if not path.exists():

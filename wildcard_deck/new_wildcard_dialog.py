@@ -557,12 +557,15 @@ class CharacterTabContent(QWidget):
     def __init__(self, settings: AppSettings, repo: WildcardRepository,
                  api: ThumbnailApiClient, folder_map: dict[str, set[str]],
                  default_root: str = "", parent=None,
-                 on_create=None, on_cancel=None, lora_weight_names_provider=None):
+                 on_create=None, on_cancel=None, lora_weight_names_provider=None,
+                 before_generation=None, after_generation=None):
         super().__init__(parent)
         self._settings = settings
         self._repo = repo
         self._api = api
         self._lora_weight_names_provider = lora_weight_names_provider
+        self._before_generation = before_generation
+        self._after_generation = after_generation
         self._folder_map = folder_map
         # ダイアログ下部の [キャンセル][作成] をサイドバー最下部に置くためのコールバック
         self._dlg_on_create = on_create
@@ -1150,6 +1153,8 @@ class CharacterTabContent(QWidget):
             prompt = self._costumes[row]["prompt"].strip()
         if not prompt:
             QMessageBox.warning(self, "エラー", "プロンプトを入力してください。"); return
+        if self._before_generation is not None and not self._before_generation():
+            return
         lora = self.inp_lora.toPlainText().strip()
         if lora:
             prompt = f"{lora},{prompt}"
@@ -1190,6 +1195,9 @@ class CharacterTabContent(QWidget):
         self._batch_gen_queue = [i for i, c in enumerate(self._costumes) if c.get("prompt", "").strip()]
         if not self._batch_gen_queue:
             QMessageBox.warning(self, "エラー", "プロンプトが入力されたカードがありません。"); return
+        if self._before_generation is not None and not self._before_generation():
+            self._batch_gen_queue = []
+            return
         self._batch_gen_active = True
         self._btn_gen.setEnabled(False)
         self._btn_gen_all.setEnabled(False)
@@ -1204,6 +1212,8 @@ class CharacterTabContent(QWidget):
             self._btn_gen.setEnabled(True)
             self._btn_gen_all.setEnabled(True)
             self._cleanup_thumb()
+            if self._after_generation is not None:
+                self._after_generation()
             return
         row = self._batch_gen_queue[0]
         name = self.inp_name.text().strip()
@@ -1258,6 +1268,8 @@ class CharacterTabContent(QWidget):
         self._btn_gen_all.setEnabled(True)
         QMessageBox.warning(self, "エラー", message)
         self._cleanup_thumb()
+        if self._after_generation is not None:
+            self._after_generation()
 
     def _thumb_done(self, entry: WildcardEntry, _: str):
         self._stop_thumb_loading_animation()
@@ -1273,6 +1285,8 @@ class CharacterTabContent(QWidget):
                     self._set_thumb(entry.thumbnail_path)
         self._thumb_gen_row = None
         self._cleanup_thumb()
+        if self._after_generation is not None:
+            self._after_generation()
 
     def _cleanup_thumb(self):
         if self._thumb_thread:
@@ -1424,12 +1438,15 @@ class NewWildcardDialog(QDialog):
                  api: ThumbnailApiClient, folder_children_map: dict[str, set[str]],
                  unmade_items: list[dict] | None = None,
                  custom_tabs: list[dict] | None = None,
-                 parent=None, lora_weight_names_provider=None):
+                 parent=None, lora_weight_names_provider=None,
+                 before_generation=None, after_generation=None):
         super().__init__(parent)
         self._settings = settings
         self._repo = repo
         self._api = api
         self._lora_weight_names_provider = lora_weight_names_provider
+        self._before_generation = before_generation
+        self._after_generation = after_generation
         self._folder_map = folder_children_map
         self.created_entries: list[WildcardEntry] = []
         self._unmade_items = unmade_items
@@ -1508,7 +1525,12 @@ class NewWildcardDialog(QDialog):
             on_cancel = self._on_close_clicked
         else:
             on_cancel = self._on_cancel_clicked
-        return {"on_create": self._do_create, "on_cancel": on_cancel}
+        return {
+            "on_create": self._do_create,
+            "on_cancel": on_cancel,
+            "before_generation": self._before_generation,
+            "after_generation": self._after_generation,
+        }
 
     def _build(self):
         root = QVBoxLayout(self)

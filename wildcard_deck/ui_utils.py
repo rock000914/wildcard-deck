@@ -16,6 +16,38 @@ from PySide6.QtWidgets import QLineEdit, QMenu, QPlainTextEdit, QTextEdit, QWidg
 log = logging.getLogger(__name__)
 
 
+def parse_int(text: str, default: int) -> int:
+    """数値入力欄のテキストを int へ変換する。空欄・変換失敗時は default。"""
+    s = (text or "").strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except ValueError:
+        return default
+
+
+def parse_float(text: str, default: float) -> float:
+    """数値入力欄のテキストを float へ変換する。空欄・変換失敗時は default。"""
+    s = (text or "").strip()
+    if not s:
+        return default
+    try:
+        return float(s)
+    except ValueError:
+        return default
+
+
+def add_search_history(history: list[str] | None, query: str, limit: int = 10) -> list[str]:
+    """検索履歴へ1件追加する。新規順・重複は先頭へ移動・空欄は無視・上限 limit 件。"""
+    q = (query or "").strip()
+    if not q:
+        return list(history or [])
+    result = [item for item in (history or []) if item != q]
+    result.insert(0, q)
+    return result[:limit]
+
+
 def _delete_selected_text(widget) -> None:
     """テキストウィジェットの選択範囲を削除する。
     QLineEdit/QTextEdit/QPlainTextEdit いずれでも動作する。

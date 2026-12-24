@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -33,6 +34,7 @@ from .api import ThumbnailApiClient, friendly_api_error
 from .models import AppSettings
 from .repository import WildcardRepository
 from .ui_utils import setup_japanese_context_menu as _setup_japanese_context_menu
+from .ui_utils import parse_float, parse_int
 from .widgets import NoWheelComboBox
 
 log = logging.getLogger(__name__)
@@ -54,6 +56,7 @@ UI_SECTION_SPACING = theme.SPACE_LG
 class SettingsDialog(QDialog):
     def __init__(self, settings: AppSettings, repo: WildcardRepository, api: ThumbnailApiClient, parent=None):
         super().__init__(parent)
+        self._base_settings = settings
         self.repo = repo
         self.api = api
         self.setWindowTitle("設定")
@@ -130,6 +133,22 @@ class SettingsDialog(QDialog):
         self.api_test_button.clicked.connect(self._test_api_connection)
         self.api_test_button.setFixedHeight(UI_BUTTON_OUTER_HEIGHT)
         self.api_timeout_sec = QLineEdit(str(settings.api_timeout_sec))
+        self.generation_start_command = QLineEdit(settings.generation_start_command)
+        self.generation_start_command.setPlaceholderText("空欄なら自動起動しません")
+        self.generation_start_command.setToolTip(
+            "実行ファイル名または絶対パス。例: webui-user.bat は cmd.exe、"
+            "PowerShell スクリプトは powershell.exe を起動コマンドに指定します。"
+        )
+        self.generation_start_working_dir = QLineEdit(settings.generation_start_working_dir)
+        self.generation_start_working_dir.setPlaceholderText("空欄ならアプリの作業フォルダを使用")
+        self.generation_start_arguments = QLineEdit(settings.generation_start_arguments)
+        self.generation_start_arguments.setPlaceholderText('例: /c "C:\\path\\webui-user.bat" --api')
+        self.generation_start_arguments.setToolTip(
+            "コマンドの引数を空白区切りで入力します。パスに空白がある場合は引用符で囲みます。"
+        )
+        self.generation_start_timeout_sec = QLineEdit(str(settings.generation_start_timeout_sec))
+        self.generation_stop_after_generation = QCheckBox("このアプリが起動した生成サービスを生成後に終了する")
+        self.generation_stop_after_generation.setChecked(settings.generation_stop_after_generation)
         self.generation_prompt_prefix = QPlainTextEdit(settings.generation_prompt_prefix)
         self.generation_prompt_prefix.setMaximumHeight(90)
         self.generation_negative_prompt = QPlainTextEdit(settings.generation_negative_prompt)
@@ -141,6 +160,8 @@ class SettingsDialog(QDialog):
         self.generation_sampler_name = QLineEdit(settings.generation_sampler_name)
         self.generation_adetailer_enabled = QCheckBox("ADetailer を使う")
         self.generation_adetailer_enabled.setChecked(settings.generation_adetailer_enabled)
+        self.thumbnail_random_wc_enabled = QCheckBox("サムネイル生成にランダムワイルドカードを合成する")
+        self.thumbnail_random_wc_enabled.setChecked(settings.thumbnail_random_wildcard)
         self.thumbnail_size = QLineEdit(str(settings.thumbnail_size))
         self.random_output_root = self._path_row(settings.random_output_root)
         self.random_concept_root = self._path_row(settings.random_concept_root)
@@ -254,6 +275,11 @@ class SettingsDialog(QDialog):
         api_url_layout.addWidget(self.api_test_button, 0)
         common_form.addRow("APIベースURL", api_url_row)
         common_form.addRow("APIタイムアウト", self.api_timeout_sec)
+        common_form.addRow("生成サービス起動コマンド", self.generation_start_command)
+        common_form.addRow("起動時の作業フォルダ", self.generation_start_working_dir)
+        common_form.addRow("起動引数", self.generation_start_arguments)
+        common_form.addRow("起動待機上限（秒）", self.generation_start_timeout_sec)
+        common_form.addRow("生成後の動作", self.generation_stop_after_generation)
         common_content_layout.addWidget(api_box)
 
         display_box, display_form = self._section_form("表示")
@@ -311,6 +337,7 @@ class SettingsDialog(QDialog):
 
         random_wc_box, random_wc_form = self._section_form("ランダムワイルドカード")
         self.thumbnail_random_wc_root = self._path_row(settings.thumbnail_random_wildcard_root)
+        random_wc_form.addRow(self.thumbnail_random_wc_enabled)
         random_wc_form.addRow("ワイルドカードフォルダ", self.thumbnail_random_wc_root["widget"])
         thumbnail_content_layout.addWidget(random_wc_box)
 
@@ -482,63 +509,8 @@ class SettingsDialog(QDialog):
             self._show_error("API", friendly_api_error(exc, self._candidate_settings()))
 
     def _candidate_settings(self) -> AppSettings:
-        def _parse_int(text: str, default: int) -> int:
-            s = text.strip()
-            if not s:
-                return default
-            try:
-                return int(s)
-            except ValueError:
-                return default
-
-        def _parse_float(text: str, default: float) -> float:
-            s = text.strip()
-            if not s:
-                return default
-            try:
-                return float(s)
-            except ValueError:
-                return default
-
-        return AppSettings(
-            library_root=self.library_root["line_edit"].text().strip(),
-            thumbnail_root=self.thumbnail_root["line_edit"].text().strip(),
-            source_wildcard_root=self.source_wildcard_root["line_edit"].text().strip(),
-            source_thumbnail_root=self.source_thumbnail_root["line_edit"].text().strip(),
-            lora_root=self.lora_root["line_edit"].text().strip(),
-            ui_language=str(self.ui_language.currentData() or i18n.DEFAULT_LANGUAGE),
-            api_base_url=self.api_base_url.text().strip(),
-            api_timeout_sec=_parse_int(self.api_timeout_sec.text(), 120),
-            generation_prompt_prefix=self.generation_prompt_prefix.toPlainText().strip(),
-            generation_negative_prompt=self.generation_negative_prompt.toPlainText(),
-            generation_width=_parse_int(self.generation_width.text(), 512),
-            generation_height=_parse_int(self.generation_height.text(), 768),
-            generation_steps=_parse_int(self.generation_steps.text(), 20),
-            generation_cfg_scale=_parse_float(self.generation_cfg_scale.text(), 7.0),
-            generation_sampler_name=self.generation_sampler_name.text().strip(),
-            generation_adetailer_enabled=False,
-            generation_extra_payload_json="{}",
-            include_lora_on_copy=True,
-            thumbnail_size=_parse_int(self.thumbnail_size.text(), 260),
-            random_output_root=self.random_output_root["line_edit"].text().strip(),
-            random_concept_root=self.random_concept_root["line_edit"].text().strip(),
-            random_concept_include_subfolders=bool(self.random_concept_scope.currentData()),
-            random_character_root=self.random_character_root["line_edit"].text().strip(),
-            random_character_include_subfolders=bool(self.random_character_scope.currentData()),
-            random_prompt=self.random_prompt.toPlainText().strip(),
-            random_negative_prompt=self.random_negative_prompt.toPlainText(),
-            random_width=_parse_int(self.random_width.text(), 512),
-            random_height=_parse_int(self.random_height.text(), 768),
-            random_steps=_parse_int(self.random_steps.text(), 20),
-            random_batch_count=_parse_int(self.random_batch_count.text(), 1),
-            random_batch_size=_parse_int(self.random_batch_size.text(), 1),
-            random_cfg_scale=_parse_float(self.random_cfg_scale.text(), 7.0),
-            random_sampler_name=self.random_sampler_name.text().strip(),
-            random_seed_mode=str(self.random_seed_mode.currentData() or "random"),
-            random_seed=_parse_int(self.random_seed.text(), -1),
-            random_checkpoint_name=self.random_checkpoint_name.currentText().strip(),
-            random_adetailer_enabled=self.random_adetailer_enabled.isChecked(),
-        )
+        """検証・接続確認用の候補設定（B3: build_settings と同じ構築を使う）。"""
+        return self._settings_from_widgets(self._base_settings)
 
     def _refresh_random_checkpoint_list(self) -> None:
         current = self.random_checkpoint_name.currentText().strip()
@@ -596,26 +568,10 @@ class SettingsDialog(QDialog):
             f"設定パス: {configured}"
         )
 
-    def build_settings(self, base_settings: AppSettings) -> AppSettings:
-        def _pi(text: str, default: int) -> int:
-            s = text.strip()
-            if not s:
-                return default
-            try:
-                return int(s)
-            except ValueError:
-                return default
-
-        def _pf(text: str, default: float) -> float:
-            s = text.strip()
-            if not s:
-                return default
-            try:
-                return float(s)
-            except ValueError:
-                return default
-
-        return AppSettings(
+    def _settings_from_widgets(self, base_settings: AppSettings) -> AppSettings:
+        """B3: ウィジェット編集項目だけを replace で上書きし、未編集項目は base のまま保持する。"""
+        return replace(
+            base_settings,
             library_root=self.library_root["line_edit"].text().strip(),
             thumbnail_root=self.thumbnail_root["line_edit"].text().strip(),
             source_wildcard_root=self.source_wildcard_root["line_edit"].text().strip(),
@@ -623,52 +579,45 @@ class SettingsDialog(QDialog):
             lora_root=self.lora_root["line_edit"].text().strip(),
             ui_language=str(self.ui_language.currentData() or base_settings.ui_language),
             api_base_url=self.api_base_url.text().strip(),
-            api_timeout_sec=_pi(self.api_timeout_sec.text(), base_settings.api_timeout_sec),
+            api_timeout_sec=parse_int(self.api_timeout_sec.text(), base_settings.api_timeout_sec),
+            generation_start_command=self.generation_start_command.text().strip(),
+            generation_start_working_dir=self.generation_start_working_dir.text().strip(),
+            generation_start_arguments=self.generation_start_arguments.text().strip(),
+            generation_start_timeout_sec=max(5, parse_int(self.generation_start_timeout_sec.text(), base_settings.generation_start_timeout_sec)),
+            generation_stop_after_generation=self.generation_stop_after_generation.isChecked(),
             generation_prompt_prefix=self.generation_prompt_prefix.toPlainText().strip(),
             generation_negative_prompt=self.generation_negative_prompt.toPlainText(),
-            generation_width=_pi(self.generation_width.text(), base_settings.generation_width),
-            generation_height=_pi(self.generation_height.text(), base_settings.generation_height),
-            generation_steps=_pi(self.generation_steps.text(), base_settings.generation_steps),
-            generation_cfg_scale=_pf(self.generation_cfg_scale.text(), base_settings.generation_cfg_scale),
+            generation_width=parse_int(self.generation_width.text(), base_settings.generation_width),
+            generation_height=parse_int(self.generation_height.text(), base_settings.generation_height),
+            generation_steps=parse_int(self.generation_steps.text(), base_settings.generation_steps),
+            generation_cfg_scale=parse_float(self.generation_cfg_scale.text(), base_settings.generation_cfg_scale),
             generation_sampler_name=self.generation_sampler_name.text().strip(),
             generation_adetailer_enabled=self.generation_adetailer_enabled.isChecked(),
-            generation_extra_payload_json=base_settings.generation_extra_payload_json,
-            thumbnail_random_wildcard=base_settings.thumbnail_random_wildcard,
+            thumbnail_random_wildcard=self.thumbnail_random_wc_enabled.isChecked(),
             thumbnail_random_wildcard_root=self.thumbnail_random_wc_root["line_edit"].text().strip() or base_settings.thumbnail_random_wildcard_root,
-            include_lora_on_copy=base_settings.include_lora_on_copy,
-            thumbnail_size=_pi(self.thumbnail_size.text(), base_settings.thumbnail_size),
+            thumbnail_size=parse_int(self.thumbnail_size.text(), base_settings.thumbnail_size),
             random_output_root=self.random_output_root["line_edit"].text().strip() or base_settings.random_output_root,
-            random_save_mode=base_settings.random_save_mode,
             random_concept_root=self.random_concept_root["line_edit"].text().strip() or base_settings.random_concept_root,
             random_concept_include_subfolders=bool(self.random_concept_scope.currentData()),
-            random_wildcard_per_generation=base_settings.random_wildcard_per_generation,
             random_character_root=self.random_character_root["line_edit"].text().strip() or base_settings.random_character_root,
             random_character_include_subfolders=bool(self.random_character_scope.currentData()),
             random_prompt=self.random_prompt.toPlainText().strip(),
             random_negative_prompt=self.random_negative_prompt.toPlainText(),
-            random_width=_pi(self.random_width.text(), base_settings.random_width),
-            random_height=_pi(self.random_height.text(), base_settings.random_height),
-            random_steps=_pi(self.random_steps.text(), base_settings.random_steps),
-            random_batch_count=_pi(self.random_batch_count.text(), base_settings.random_batch_count),
-            random_batch_size=_pi(self.random_batch_size.text(), base_settings.random_batch_size),
-            random_cfg_scale=_pf(self.random_cfg_scale.text(), base_settings.random_cfg_scale),
+            random_width=parse_int(self.random_width.text(), base_settings.random_width),
+            random_height=parse_int(self.random_height.text(), base_settings.random_height),
+            random_steps=parse_int(self.random_steps.text(), base_settings.random_steps),
+            random_batch_count=parse_int(self.random_batch_count.text(), base_settings.random_batch_count),
+            random_batch_size=parse_int(self.random_batch_size.text(), base_settings.random_batch_size),
+            random_cfg_scale=parse_float(self.random_cfg_scale.text(), base_settings.random_cfg_scale),
             random_sampler_name=self.random_sampler_name.text().strip() or base_settings.random_sampler_name,
             random_seed_mode=str(self.random_seed_mode.currentData() or base_settings.random_seed_mode),
-            random_seed=_pi(self.random_seed.text(), base_settings.random_seed),
+            random_seed=parse_int(self.random_seed.text(), base_settings.random_seed),
             random_checkpoint_name=self.random_checkpoint_name.currentText().strip(),
             random_adetailer_enabled=self.random_adetailer_enabled.isChecked(),
-            window_width=base_settings.window_width,
-            window_height=base_settings.window_height,
-            window_maximized=base_settings.window_maximized,
-            splitter_sizes=base_settings.splitter_sizes,
-            left_split_sizes=base_settings.left_split_sizes,
-            last_folder=base_settings.last_folder,
-            sort_mode=base_settings.sort_mode,
-            sort_key=base_settings.sort_key,
-            sort_order=base_settings.sort_order,
-            scroll_step=base_settings.scroll_step,
-            new_wildcard_custom_tabs=base_settings.new_wildcard_custom_tabs,
         )
+
+    def build_settings(self, base_settings: AppSettings) -> AppSettings:
+        return self._settings_from_widgets(base_settings)
 
     def accept(self) -> None:
         try:
