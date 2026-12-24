@@ -75,7 +75,7 @@ from .icons import icon_folder, icon_home, icon_lora, icon_new_card, icon_panel,
 from . import theme
 from . import i18n
 from .models import AppSettings, WildcardEntry
-from .repository import CONFLICT_POLICIES, OperationCancelledError, WildcardRepository, ensure_thumbnail_destination, next_gallery_slot, sidecar_metadata_path, strip_lora_tags, parse_prompt_tags, extract_lora_names, replace_lora_name, validate_lora_replacement_name, backup_existing_thumbnail, thumbnail_backup_destination, THUMB_BACKUP_SUBDIR, _safe_resolve_path, build_thumbnail_gallery_index, thumbnail_folder_listing, atomic_write_text
+from .repository import CONFLICT_POLICIES, OperationCancelledError, WildcardRepository, ensure_thumbnail_destination, move_to_trash, next_gallery_slot, sidecar_metadata_path, strip_lora_tags, parse_prompt_tags, extract_lora_names, replace_lora_name, validate_lora_replacement_name, backup_existing_thumbnail, thumbnail_backup_destination, THUMB_BACKUP_SUBDIR, _safe_resolve_path, build_thumbnail_gallery_index, thumbnail_folder_listing, atomic_write_text
 from .thumbnail_model import ThumbnailListModel, ThumbnailItemDelegate, ThumbnailCardDelegate, CARD_TITLE_HEIGHT, CARD_FRAME_PADDING, lora_name_key, thumbnail_paths_equal, entry_lost_loras
 from .thumbnail_workers import ThumbnailLoadSignals, ThumbnailLoadTask, EntryContentLoadSignals, EntryContentLoadTask, PreviewLoadSignals, PreviewLoadTask, cover_crop
 from .tag_editor import FlowLayout, TagChip, TagEditorWidget
@@ -100,6 +100,7 @@ from .widgets import (
     ToastPopup,
 )
 from .settings_dialog import SettingsDialog
+from .random_generation_dialog import RandomGenerationDialog
 from .ui_utils import add_search_history, parse_float, parse_int
 from .generation_service import GenerationServiceController
 from .integrity import collect_integrity_report, startup_integrity_warnings
@@ -244,435 +245,6 @@ class TreeCountDelegate(QStyledItemDelegate):
         rect = opt.rect.adjusted(0, 0, -theme.SPACE_SM, 0)
         painter.drawText(rect, Qt.AlignRight | Qt.AlignVCenter, text)
         painter.restore()
-
-
-class RandomGenerationDialog(QDialog):
-    def __init__(
-        self,
-        settings: AppSettings,
-        repo: WildcardRepository,
-        api: ThumbnailApiClient,
-        parent=None,
-        *,
-        preset_prompt_text: str = "",
-        lora_weight_names: set[str] | None = None,
-    ):
-        super().__init__(parent)
-        self.settings = settings
-        self.repo = repo
-        self.api = api
-        self.preset_prompt_text = preset_prompt_text.strip()
-        self.lora_weight_names = lora_weight_names
-        self.setWindowTitle("ランダム生成")
-        # 外観は app.setStyleSheet(theme.app_style()) の基底に任せる。
-        # ここで QDialog/QPushButton の一括指定を残すと、基底の部品スタイル
-        # （Secondaryボタン・入力欄・グループボックス）が全部上書きされて消える。
-        self.setStyleSheet(f"""
-            QGroupBox {{
-                padding: 6px 0px 10px 0px;
-            }}
-            QGroupBox::title {{
-                left: {UI_CARD_MARGIN_X}px;
-                padding: 0 {theme.SPACE_SM}px;
-            }}
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(UI_OUTER_MARGIN, UI_OUTER_MARGIN, UI_OUTER_MARGIN, UI_OUTER_MARGIN)
-        layout.setSpacing(UI_SECTION_SPACING)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet(theme.scroll_area())
-        layout.addWidget(scroll, 3)
-
-        content = QWidget()
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, 12, 0)
-        content_layout.setSpacing(10)
-        scroll.setWidget(content)
-
-        overview = QLabel(
-            "毎回 1 件の wildcard を抽選して、固定プロンプトと固定キャラクターに合成して生成します。"
-        )
-        overview.setWordWrap(True)
-        overview.setStyleSheet(f"QLabel {{ {theme.note()} background: transparent; padding: 2px 4px; }}")
-        content_layout.addWidget(overview)
-        lost_notice = QLabel("LOSTカードは抽選から除外されます" if lora_weight_names is not None else "LoRAフォルダ未設定のためLOST除外できません")
-        lost_notice.setWordWrap(True)
-        lost_notice.setStyleSheet(f"QLabel {{ {theme.note()} background: transparent; padding: 2px 4px; }}")
-        content_layout.addWidget(lost_notice)
-
-        source_box = QGroupBox("抽選元")
-        source_layout = QGridLayout(source_box)
-        source_layout.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y, UI_CARD_PADDING_X, UI_CARD_PADDING_Y + 8)
-        source_layout.setHorizontalSpacing(UI_SECTION_SPACING)
-        source_layout.setVerticalSpacing(8)
-        source_layout.setColumnStretch(1, 1)
-
-        fixed_box = QGroupBox("固定入力")
-        fixed_layout = QGridLayout(fixed_box)
-        fixed_layout.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y, UI_CARD_PADDING_X, UI_CARD_PADDING_Y + 8)
-        fixed_layout.setHorizontalSpacing(UI_SECTION_SPACING)
-        fixed_layout.setVerticalSpacing(8)
-        fixed_layout.setColumnStretch(1, 1)
-
-        param_box = QGroupBox("生成パラメータ")
-        param_layout = QGridLayout(param_box)
-        param_layout.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y, UI_CARD_PADDING_X, UI_CARD_PADDING_Y + 8)
-        param_layout.setHorizontalSpacing(16)
-        param_layout.setVerticalSpacing(8)
-        param_layout.setColumnStretch(1, 1)
-        param_layout.setColumnStretch(3, 1)
-
-        advanced_box = QGroupBox("高度な設定")
-        advanced_layout = QGridLayout(advanced_box)
-        advanced_layout.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y, UI_CARD_PADDING_X, UI_CARD_PADDING_Y + 8)
-        advanced_layout.setHorizontalSpacing(16)
-        advanced_layout.setVerticalSpacing(8)
-        advanced_layout.setColumnStretch(1, 1)
-
-        self.output_root = self._path_row(settings.random_output_root)
-        self.save_mode = NoWheelComboBox()
-        self.save_mode.addItem("直接保存", "direct")
-        self.save_mode.addItem("日付フォルダを作成", "date_folder")
-        # M16 修正: 以前は settings.random_save_mode の値に関わらず常に
-        # "direct" (index 0) がデフォルトになり、初回起動時に
-        # models.py のデフォルト "date_folder" が "direct" で上書きされていた。
-        # 設定値を尊重する。
-        self.save_mode.setCurrentIndex(1 if settings.random_save_mode == "date_folder" else 0)
-        self.wildcard_root = self._path_row(settings.random_concept_root)
-        self.wildcard_include_subfolders = NoWheelComboBox()
-        self.wildcard_include_subfolders.addItem("直下のみ", False)
-        self.wildcard_include_subfolders.addItem("サブフォルダ含む", True)
-        self.wildcard_include_subfolders.setCurrentIndex(1 if settings.random_concept_include_subfolders else 0)
-        self.wildcard_per_generation = QCheckBox("生成ごとに wildcard を変える")
-        self.wildcard_per_generation.setChecked(settings.random_wildcard_per_generation)
-
-        self.prompt_edit = QPlainTextEdit(self.preset_prompt_text or settings.random_prompt)
-        self.prompt_edit.setPlaceholderText("固定プロンプト")
-        self.prompt_edit.setMinimumHeight(92)
-        self.prompt_edit.setMaximumHeight(120)
-        self.character_text = QPlainTextEdit("")
-        self.character_text.setPlaceholderText("固定キャラクター")
-        self.character_text.setMinimumHeight(92)
-        self.character_text.setMaximumHeight(120)
-        self.negative_prompt_edit = QPlainTextEdit(settings.random_negative_prompt)
-        self.negative_prompt_edit.setPlaceholderText("ネガティブプロンプト")
-        self.negative_prompt_edit.setMinimumHeight(76)
-        self.negative_prompt_edit.setMaximumHeight(100)
-
-        self.random_steps = QLineEdit(str(settings.random_steps))
-        self.random_width = QLineEdit(str(settings.random_width))
-        self.random_height = QLineEdit(str(settings.random_height))
-        self.random_batch_count = QLineEdit(str(settings.random_batch_count))
-        self.random_batch_size = QLineEdit(str(settings.random_batch_size))
-        self.random_cfg_scale = QLineEdit(str(settings.random_cfg_scale))
-        self.random_sampler_name = QLineEdit(settings.random_sampler_name)
-        self.random_seed_mode = NoWheelComboBox()
-        self.random_seed_mode.addItem("ランダム", "random")
-        self.random_seed_mode.addItem("固定", "fixed")
-        self.random_seed_mode.setCurrentIndex(0 if settings.random_seed_mode != "fixed" else 1)
-        self.random_seed = QLineEdit(str(settings.random_seed))
-        self.random_checkpoint_name = NoWheelComboBox()
-        self.random_checkpoint_name.setEditable(True)
-        self.random_checkpoint_name.setInsertPolicy(QComboBox.NoInsert)
-        self.random_checkpoint_name.addItem(settings.random_checkpoint_name or "")
-        self.random_checkpoint_name.setCurrentText(settings.random_checkpoint_name)
-        self.random_refresh_checkpoints_button = QPushButton("候補更新")
-        self.random_refresh_checkpoints_button.clicked.connect(self._refresh_random_checkpoint_list)
-        self.random_refresh_checkpoints_button.setFixedHeight(theme.BUTTON_HEIGHT)
-        self.random_checkpoint_status = QLabel("checkpoint 候補を取得できます")
-        self.random_checkpoint_status.setWordWrap(True)
-        self.random_checkpoint_status.setMinimumHeight(20)
-        self.random_checkpoint_status.setStyleSheet(f"color: {theme.WARNING};")
-        self.random_adetailer_enabled = QCheckBox("ADetailer を使う")
-        self.random_adetailer_enabled.setChecked(settings.random_adetailer_enabled)
-
-        for widget in (
-            self.random_steps,
-            self.random_width,
-            self.random_height,
-            self.random_batch_count,
-            self.random_batch_size,
-            self.random_cfg_scale,
-            self.random_sampler_name,
-            self.random_seed,
-        ):
-            self._style_compact_line_field(widget)
-        for widget in (
-            self.wildcard_include_subfolders,
-            self.random_seed_mode,
-            self.random_checkpoint_name,
-            self.save_mode,
-        ):
-            self._style_compact_combo_field(widget)
-        self._style_compact_line_field(self.output_root["line_edit"])
-        self._style_compact_line_field(self.wildcard_root["line_edit"])
-        self.random_refresh_checkpoints_button.setFixedHeight(30)
-
-        source_layout.addWidget(self._field_label("保存先"), 0, 0)
-        source_layout.addWidget(self.output_root["widget"], 0, 1, 1, 3)
-        source_layout.addWidget(self._field_label("保存方法"), 1, 0)
-        source_layout.addWidget(self.save_mode, 1, 1, 1, 3)
-        source_layout.addWidget(self._field_label("ワイルドカードフォルダ"), 2, 0)
-        source_layout.addWidget(self.wildcard_root["widget"], 2, 1, 1, 3)
-        source_layout.addWidget(self._field_label("範囲"), 3, 0)
-        source_layout.addWidget(self.wildcard_include_subfolders, 3, 1)
-        source_layout.addWidget(self.wildcard_per_generation, 4, 0, 1, 4)
-
-        fixed_layout.addWidget(self._field_label("固定プロンプト"), 0, 0)
-        fixed_layout.addWidget(self.prompt_edit, 0, 1, 1, 3)
-        fixed_layout.addWidget(self._field_label("固定キャラクター"), 1, 0)
-        fixed_layout.addWidget(self.character_text, 1, 1, 1, 3)
-        fixed_layout.addWidget(self._field_label("ネガティブ"), 2, 0)
-        fixed_layout.addWidget(self.negative_prompt_edit, 2, 1, 1, 3)
-
-        param_layout.addWidget(self._field_label("Steps"), 0, 0)
-        param_layout.addWidget(self.random_steps, 0, 1)
-        param_layout.addWidget(self._field_label("CFG"), 0, 2)
-        param_layout.addWidget(self.random_cfg_scale, 0, 3)
-        param_layout.addWidget(self._field_label("Width"), 1, 0)
-        param_layout.addWidget(self.random_width, 1, 1)
-        param_layout.addWidget(self._field_label("Height"), 1, 2)
-        param_layout.addWidget(self.random_height, 1, 3)
-        param_layout.addWidget(self._field_label("Batch Size"), 2, 0)
-        param_layout.addWidget(self.random_batch_size, 2, 1)
-        param_layout.addWidget(self._field_label("Batch Count"), 2, 2)
-        param_layout.addWidget(self.random_batch_count, 2, 3)
-        param_layout.addWidget(self._field_label("サンプラー"), 3, 0)
-        param_layout.addWidget(self.random_sampler_name, 3, 1, 1, 3)
-
-        seed_row = QWidget()
-        seed_layout = QHBoxLayout(seed_row)
-        seed_layout.setContentsMargins(0, 0, 0, 0)
-        seed_layout.setSpacing(UI_SECTION_SPACING)
-        seed_layout.addWidget(self.random_seed_mode, 0)
-        seed_layout.addWidget(self.random_seed, 1)
-        param_layout.addWidget(self._field_label("Seed"), 4, 0)
-        param_layout.addWidget(seed_row, 4, 1, 1, 3)
-
-        checkpoint_row = QWidget()
-        checkpoint_layout = QHBoxLayout(checkpoint_row)
-        checkpoint_layout.setContentsMargins(0, 0, 0, 0)
-        checkpoint_layout.setSpacing(UI_SECTION_SPACING)
-        checkpoint_layout.addWidget(self.random_checkpoint_name, 1)
-        checkpoint_layout.addWidget(self.random_refresh_checkpoints_button, 0)
-        advanced_layout.addWidget(self._field_label("Checkpoint"), 0, 0)
-        advanced_layout.addWidget(checkpoint_row, 0, 1, 1, 3)
-        advanced_layout.addWidget(self.random_checkpoint_status, 1, 1, 1, 3)
-        advanced_layout.addWidget(self.random_adetailer_enabled, 2, 0, 1, 4)
-        advanced_layout.setRowMinimumHeight(1, 24)
-
-        content_layout.addWidget(source_box)
-        content_layout.addWidget(fixed_box)
-        content_layout.addWidget(param_box)
-        content_layout.addWidget(advanced_box)
-        self._stabilize_random_dialog_layout(content, scroll, [source_box, fixed_box, param_box, advanced_box])
-
-        self.result_box = QPlainTextEdit()
-        self.result_box.setReadOnly(True)
-        self.result_box.setPlaceholderText("生成結果がここに表示されます")
-        self.result_box.setMinimumHeight(80)
-        self.result_box.setMaximumHeight(96)
-        layout.addWidget(self.result_box, 1)
-
-        self.status_label = QLabel("待機中")
-        layout.addWidget(self.status_label)
-
-        button_row = QHBoxLayout()
-        self.generate_button = QPushButton("生成開始")
-        self.generate_button.clicked.connect(self.start_generation)
-        self.generate_button.setFixedHeight(theme.BUTTON_HEIGHT)
-        self.close_button = QPushButton("閉じる")
-        self.close_button.clicked.connect(self.reject)
-        self.close_button.setFixedHeight(theme.BUTTON_HEIGHT)
-        button_row.addWidget(self.generate_button)
-        button_row.addWidget(self.close_button)
-        layout.addLayout(button_row)
-
-        self._apply_random_dialog_geometry(scroll, content, [source_box, fixed_box, param_box, advanced_box])
-
-
-        self._thread: QThread | None = None
-        self._worker: RandomGenerationWorker | None = None
-
-        # コンテキストメニューを日本語化
-        _setup_japanese_context_menu(self.prompt_edit)
-        _setup_japanese_context_menu(self.character_text)
-        _setup_japanese_context_menu(self.negative_prompt_edit)
-        _setup_japanese_context_menu(self.result_box)
-
-    def start_generation(self) -> None:
-        if self._thread is not None and self._thread.isRunning():
-            return
-
-        # B7: 数値解析は ui_utils.parse_int / parse_float へ共通化
-        request = RandomGenerationRequest(
-            prompt=self.prompt_edit.toPlainText().strip(),
-            negative_prompt=self.negative_prompt_edit.toPlainText(),
-            output_root=self.output_root["line_edit"].text().strip(),
-            save_mode=str(self.save_mode.currentData() or "direct"),
-            wildcard_root=self.wildcard_root["line_edit"].text().strip(),
-            wildcard_include_subfolders=bool(self.wildcard_include_subfolders.currentData()),
-            wildcard_per_generation=self.wildcard_per_generation.isChecked(),
-            character_text=self.character_text.toPlainText(),
-            width=parse_int(self.random_width.text(), self.settings.random_width),
-            height=parse_int(self.random_height.text(), self.settings.random_height),
-            steps=parse_int(self.random_steps.text(), self.settings.random_steps),
-            batch_count=parse_int(self.random_batch_count.text(), self.settings.random_batch_count),
-            batch_size=parse_int(self.random_batch_size.text(), self.settings.random_batch_size),
-            cfg_scale=parse_float(self.random_cfg_scale.text(), self.settings.random_cfg_scale),
-            sampler_name=self.random_sampler_name.text().strip() or self.settings.random_sampler_name,
-            seed_mode=str(self.random_seed_mode.currentData() or self.settings.random_seed_mode),
-            seed=parse_int(self.random_seed.text(), self.settings.random_seed),
-            checkpoint_name=self.random_checkpoint_name.currentText().strip(),
-            adetailer_enabled=self.random_adetailer_enabled.isChecked(),
-            lora_weight_names=self.lora_weight_names,
-        )
-        self.generate_button.setEnabled(False)
-        self.status_label.setText("生成中...")
-        self.result_box.clear()
-
-        self._thread = QThread(self)
-        self._worker = RandomGenerationWorker(self.settings, self.api, self.repo, request)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.finished.connect(self._on_generation_finished)
-        self._worker.failed.connect(self._on_generation_failed)
-        self._worker.finished.connect(self._cleanup_worker)
-        self._worker.failed.connect(self._cleanup_worker)
-        self._thread.start()
-
-    def build_settings(self, base_settings: AppSettings) -> AppSettings:
-        """RandomGenerationDialog の確定設定を構築する。M8 修正で安全パース。"""
-        # B7: 数値解析は ui_utils.parse_int / parse_float へ共通化
-        return replace(
-            base_settings,
-            random_output_root=self.output_root["line_edit"].text().strip() or base_settings.random_output_root,
-            random_save_mode=str(self.save_mode.currentData() or "direct"),
-            random_concept_root=self.wildcard_root["line_edit"].text().strip() or base_settings.random_concept_root,
-            random_concept_include_subfolders=bool(self.wildcard_include_subfolders.currentData()),
-            random_wildcard_per_generation=self.wildcard_per_generation.isChecked(),
-            random_prompt=self.prompt_edit.toPlainText().strip(),
-            random_negative_prompt=self.negative_prompt_edit.toPlainText(),
-            random_width=parse_int(self.random_width.text(), base_settings.random_width),
-            random_height=parse_int(self.random_height.text(), base_settings.random_height),
-            random_steps=parse_int(self.random_steps.text(), base_settings.random_steps),
-            random_batch_count=parse_int(self.random_batch_count.text(), base_settings.random_batch_count),
-            random_batch_size=parse_int(self.random_batch_size.text(), base_settings.random_batch_size),
-            random_cfg_scale=parse_float(self.random_cfg_scale.text(), base_settings.random_cfg_scale),
-            random_sampler_name=self.random_sampler_name.text().strip() or base_settings.random_sampler_name,
-            random_seed_mode=str(self.random_seed_mode.currentData() or base_settings.random_seed_mode),
-            random_seed=parse_int(self.random_seed.text(), base_settings.random_seed),
-            random_checkpoint_name=self.random_checkpoint_name.currentText().strip(),
-            random_adetailer_enabled=self.random_adetailer_enabled.isChecked(),
-        )
-
-    def _on_generation_finished(self, saved_paths: list[str], prompt: str) -> None:
-        self.status_label.setText(f"{len(saved_paths)} 件を保存しました")
-        self.result_box.setPlainText("\n".join(saved_paths) + (f"\n\nPrompt:\n{prompt}" if prompt else ""))
-
-    def _on_generation_failed(self, message: str) -> None:
-        self.status_label.setText("失敗")
-        self.result_box.setPlainText(message)
-
-    def _cleanup_worker(self, *args) -> None:
-        self.generate_button.setEnabled(True)
-        if self._thread is not None:
-            self._thread.quit()
-            self._thread.wait(2000)
-            self._thread.deleteLater()
-        if self._worker is not None:
-            self._worker.deleteLater()
-        self._thread = None
-        self._worker = None
-
-    def _refresh_random_checkpoint_list(self) -> None:
-        current = self.random_checkpoint_name.currentText().strip()
-        try:
-            checkpoints = self.api.list_checkpoints(self.settings)
-        except Exception as exc:
-            self.random_checkpoint_status.setStyleSheet(f"color: {theme.DANGER_TEXT};")
-            self.random_checkpoint_status.setText(f"候補一覧を取得できません: {exc}")
-            return
-
-        self.random_checkpoint_name.blockSignals(True)
-        try:
-            self.random_checkpoint_name.clear()
-            self.random_checkpoint_name.addItem("")
-            for checkpoint in checkpoints:
-                self.random_checkpoint_name.addItem(checkpoint)
-            if current and current not in checkpoints:
-                self.random_checkpoint_name.addItem(current)
-            self.random_checkpoint_name.setCurrentText(current)
-            if checkpoints:
-                self.random_checkpoint_status.setStyleSheet(f"color: {theme.OK};")
-                self.random_checkpoint_status.setText(f"{len(checkpoints)} 件の checkpoint 候補を取得しました")
-            else:
-                self.random_checkpoint_status.setStyleSheet(f"color: {theme.WARNING};")
-                self.random_checkpoint_status.setText("checkpoint 候補が見つかりませんでした")
-        finally:
-            self.random_checkpoint_name.blockSignals(False)
-
-    def _path_row(self, value: str) -> dict[str, QWidget]:
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        line_edit = QLineEdit(value)
-        line_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        _setup_japanese_context_menu(line_edit)
-        button = QPushButton("参照")
-        button.setFixedWidth(72)
-        button.setFixedHeight(theme.BUTTON_HEIGHT)
-        button.clicked.connect(lambda: self._pick_directory(line_edit))
-        layout.addWidget(line_edit)
-        layout.addWidget(button)
-        return {"widget": row, "line_edit": line_edit}
-
-    @staticmethod
-    def _field_label(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        label.setMinimumWidth(92)
-        label.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600;")
-        return label
-
-    def _stabilize_random_dialog_layout(self, content: QWidget, scroll: QScrollArea, boxes: list[QGroupBox]) -> None:
-        content.adjustSize()
-        content_width = max(box.sizeHint().width() for box in boxes)
-        scrollbar_width = scroll.verticalScrollBar().sizeHint().width() + 8
-        target_width = content_width + scrollbar_width + (UI_OUTER_MARGIN * 2)
-        content.setMinimumWidth(content_width)
-        scroll.setMinimumWidth(target_width)
-        self.setMinimumWidth(max(self.minimumWidth(), target_width + (UI_OUTER_MARGIN * 2)))
-        if self.width() < self.minimumWidth():
-            self.resize(self.minimumWidth(), self.height())
-
-    def _apply_random_dialog_geometry(self, scroll: QScrollArea, content: QWidget, boxes: list[QGroupBox]) -> None:
-        screen = self.screen() or QApplication.primaryScreen()
-        available = screen.availableGeometry() if screen else None
-        screen_w = available.width() if available else 1280
-        screen_h = available.height() if available else 900
-
-        w = min(max(860, self.minimumWidth()), screen_w - 80)
-        h = min(screen_h - 80, screen_h - 80)
-        self.resize(w, h)
-
-    def _pick_directory(self, line_edit: QLineEdit) -> None:
-        selected = QFileDialog.getExistingDirectory(self, "フォルダ選択", line_edit.text())
-        if selected:
-            line_edit.setText(selected)
-
-    # 入力部品の配色・角丸・境界は theme.app_style() の基底に一本化した。
-    # ここでは高さの指定だけを持つ（旧: #1a1d22/#2d3640 の重複定義を削除）。
-    def _style_compact_line_field(self, widget: QLineEdit) -> None:
-        widget.setFixedHeight(theme.INPUT_HEIGHT - 4)
-
-    def _style_compact_combo_field(self, widget: QComboBox) -> None:
-        widget.setFixedHeight(theme.INPUT_HEIGHT - 4)
 
 
 class ImportOptionsDialog(QDialog):
@@ -3757,6 +3329,19 @@ class MainWindow(QMainWindow):
             return
         try:
             stats = self.repo.delete_folder(self.settings, folder_key)
+            library_root = _safe_resolve_path(Path(self.settings.library_root))
+            deleted_abs = str(_safe_resolve_path(library_root / Path(*folder_key.strip().replace("\\", "/").strip("/").split("/"))))
+            deleted_prefix = os.path.normcase(deleted_abs + os.sep)
+            deleted_exact = os.path.normcase(deleted_abs)
+            remaining_favs = {
+                path for path in self.favorite_paths
+                if os.path.normcase(path) != deleted_exact
+                and not os.path.normcase(path).startswith(deleted_prefix)
+            }
+            if remaining_favs != self.favorite_paths:
+                self.favorite_paths.clear()
+                self.favorite_paths.update(remaining_favs)
+                self._save_favorites()
             self.current_folder_prefix = ""
             self.rescan_library()
             self.statusBar().showMessage(
@@ -3766,32 +3351,29 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._show_error("フォルダ削除エラー", str(exc))
 
-    def _delete_card(self, entry: WildcardEntry) -> None:
-        result = self._ask_yes_no(
-            "カード削除",
-            f"以下のカードをゴミ箱に移動しますか？\n\n{entry.rel_path}\n\n関連するサムネイルと sidecar もゴミ箱に移動されます。",
-            default_button=QMessageBox.No,
-        )
-        if result != QMessageBox.Yes:
-            return
+    def _collect_card_trash_paths(self, entry: WildcardEntry) -> list[Path]:
+        """カード本体・sidecar・全サムネイル頁・退避ファイルを重複なしで列挙する。"""
         txt_path = Path(entry.abs_path)
         sidecar_path = sidecar_metadata_path(txt_path)
         thumb_path = Path(entry.thumbnail_path) if entry.thumbnail_path else None
-        errors: list[str] = []
-        for path in [txt_path, sidecar_path, thumb_path] if thumb_path is not None else [txt_path, sidecar_path]:
-            if path is None or not path.exists():
-                continue
-            if not self._move_to_trash(path):
-                errors.append(str(path))
-        if errors:
-            self._show_error("削除エラー", f"次のファイルをゴミ箱に移動できませんでした:\n\n{chr(10).join(errors)}")
-            return
-        try:
-            self.repo.delete_entry(entry.abs_path)
-            self.load_cached_entries()
-            self.statusBar().showMessage("カードをゴミ箱に移動しました。", 6000)
-        except Exception as exc:
-            self._show_error("削除エラー", str(exc))
+        paths: list[Path] = [txt_path, sidecar_path]
+        seen_keys: set[str] = {os.path.normcase(str(p)) for p in paths}
+        thumb_root = Path(self.settings.thumbnail_root)
+        gallery_names = build_thumbnail_gallery_index(
+            thumbnail_folder_listing(thumb_root, entry.rel_path)
+        ).get(entry.stem, [])
+        thumb_dir = thumb_root / Path(entry.rel_path).parent
+        extra_paths: list[Path] = [thumb_dir / name for name in gallery_names]
+        if thumb_path is not None:
+            extra_paths.append(thumb_path)
+        # C4: サムネイル退避もカードと一緒にゴミ箱へ移す（取り残すと同じ名前の再作成時に誤復元する）
+        extra_paths.append(thumbnail_backup_destination(thumb_root, entry.rel_path))
+        for candidate in extra_paths:
+            key = os.path.normcase(str(candidate))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                paths.append(candidate)
+        return paths
 
     def _rename_card(self, entry: WildcardEntry) -> None:
         old_name = entry.stem
@@ -3858,14 +3440,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "名前変更エラー", str(exc))
 
     def _move_to_trash(self, path: Path) -> bool:
-        try:
-            if not path.exists():
-                return False
-            if hasattr(QFile, "moveToTrash"):
-                return QFile.moveToTrash(str(path))
-            return False
-        except Exception:
-            return False
+        return move_to_trash(path)
 
     def _delete_selected_cards(self, entries: list[WildcardEntry] | None = None) -> None:
         # QAction.triggered は checked(bool) を渡してくるため、list 以外は無視する
@@ -3913,21 +3488,11 @@ class MainWindow(QMainWindow):
         """
         errors: list[str] = []
         deleted_count = 0
+        favorites_changed = False
         for entry in entries:
-            txt_path = Path(entry.abs_path)
-            sidecar_path = sidecar_metadata_path(txt_path)
-            thumb_path = Path(entry.thumbnail_path) if entry.thumbnail_path else None
-            paths = [txt_path, sidecar_path]
-            gallery_names = build_thumbnail_gallery_index(
-                thumbnail_folder_listing(Path(self.settings.thumbnail_root), entry.rel_path)
-            ).get(entry.stem, [])
-            thumb_dir = Path(self.settings.thumbnail_root) / Path(entry.rel_path).parent
-            paths.extend(thumb_dir / name for name in gallery_names)
-            # C4: サムネイル退避もカードと一緒にゴミ箱へ移す（取り残すと同じ名前の再作成時に誤復元する）
-            paths.append(thumbnail_backup_destination(Path(self.settings.thumbnail_root), entry.rel_path))
             entry_errors: list[str] = []
-            for path in paths:
-                if path is None or not path.exists():
+            for path in self._collect_card_trash_paths(entry):
+                if not path.exists():
                     continue
                 if not self._move_to_trash(path):
                     entry_errors.append(str(path))
@@ -3937,9 +3502,15 @@ class MainWindow(QMainWindow):
                 continue
             try:
                 self.repo.delete_entry(entry.abs_path)
+                if entry.abs_path in self.favorite_paths:
+                    self.favorite_paths.discard(entry.abs_path)
+                    favorites_changed = True
                 deleted_count += 1
             except Exception as exc:
                 errors.append(f"{entry.rel_path}: {exc}")
+
+        if favorites_changed:
+            self._save_favorites()
 
         if errors:
             self._show_error(
@@ -3950,6 +3521,37 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{deleted_count} 件のカードをゴミ箱に移動しました。", 6000)
 
         self.load_cached_entries()
+
+    def _choose_move_conflict_policy(
+        self, conflicts: list[WildcardEntry], folder_display: str
+    ) -> str | None:
+        """C2: 移動先に同名カードがある場合の扱いを選ぶ。既定はスキップ（既存保護）。"""
+        names = "\n".join(f"  {entry.name}" for entry in conflicts[:10])
+        if len(conflicts) > 10:
+            names += f"\n  ... 他 {len(conflicts) - 10} 件"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("カード移動の重複確認")
+        box.setText(
+            f"移動先「{folder_display}」に同名カードが {len(conflicts)} 件あります。\n\n"
+            f"{names}\n\n"
+            "重複するファイルの扱いを選んでください。"
+        )
+        btn_skip = box.addButton("スキップ（既存を残す）", QMessageBox.AcceptRole)
+        btn_rename = box.addButton("別名で移動", QMessageBox.ActionRole)
+        btn_overwrite = box.addButton("上書き（既存をゴミ箱へ）", QMessageBox.DestructiveRole)
+        btn_cancel = box.addButton("キャンセル", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_skip)
+        box.setEscapeButton(btn_cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_skip:
+            return "skip"
+        if clicked is btn_rename:
+            return "rename"
+        if clicked is btn_overwrite:
+            return "overwrite"
+        return None
 
     def _move_entries_to_folder(self, entries: list[WildcardEntry], dest_folder: str) -> None:
         if not entries:
@@ -3972,13 +3574,31 @@ class MainWindow(QMainWindow):
         if result != QMessageBox.Yes:
             return
 
+        conflict_policy = "error"
+        try:
+            conflicts = self.repo.find_move_conflicts(self.settings, entries, dest_folder)
+        except Exception as exc:
+            self._show_error("移動エラー", str(exc))
+            return
+        if conflicts:
+            chosen = self._choose_move_conflict_policy(conflicts, folder_display)
+            if chosen is None:
+                return
+            conflict_policy = chosen
+
         errors: list[str] = []
         moved = 0
+        skipped = 0
         moved_entries: dict[str, WildcardEntry] = {}
         for entry in entries:
             try:
                 old_abs = entry.abs_path
-                new_entry = self.repo.move_entry(self.settings, entry, dest_folder)
+                new_entry = self.repo.move_entry(
+                    self.settings, entry, dest_folder, conflict_policy=conflict_policy
+                )
+                if new_entry is None:
+                    skipped += 1
+                    continue
                 moved_entries[old_abs] = new_entry
                 # お気に入りは abs_path で管理しているため、移動後も追従させる
                 if old_abs in self.favorite_paths:
@@ -3995,7 +3615,12 @@ class MainWindow(QMainWindow):
             # 詳細ペインが移動したカードを表示していた場合、移動先へ追従させる
             if self.current_entry is not None and self.current_entry.abs_path in moved_entries:
                 self.current_entry = moved_entries[self.current_entry.abs_path]
-        self.statusBar().showMessage(f"{moved} 件のカードを「{folder_display}」に移動しました。", 6000)
+        if skipped:
+            self.statusBar().showMessage(
+                f"{moved} 件を「{folder_display}」に移動しました（スキップ {skipped} 件）。", 6000
+            )
+        else:
+            self.statusBar().showMessage(f"{moved} 件のカードを「{folder_display}」に移動しました。", 6000)
         self.load_cached_entries()
 
     def schedule_apply_filters(self) -> None:
@@ -4795,7 +4420,7 @@ class MainWindow(QMainWindow):
         if self._ask_yes_no(title, message) != QMessageBox.Yes:
             return
 
-        progress = self._create_progress_dialog(title, f"{title} 取り込み中...", can_cancel=True)
+        progress = self._create_progress_dialog(title, f"{title}中...", can_cancel=True)
         try:
             stats = self.repo.import_from_sources(
                 self.settings,
@@ -4805,7 +4430,7 @@ class MainWindow(QMainWindow):
             )
             self.rescan_library()
             self.statusBar().showMessage(
-                f"{title} 取り込み完了: ワイルドカード{stats['imported']}件 / サムネイル{stats['thumbnails']}件 / スキップ{stats['skipped']}件",
+                f"{title}完了: ワイルドカード{stats['imported']}件 / サムネイル{stats['thumbnails']}件 / スキップ{stats['skipped']}件",
                 6000,
             )
             if stats["thumbnail_source_roots"] == 0:
@@ -4841,7 +4466,7 @@ class MainWindow(QMainWindow):
             )
             self.rescan_library()
             self.statusBar().showMessage(
-                f"{title} 取り込み完了: ワイルドカード{stats['imported']}件 / サムネイル{stats['thumbnails']}件 / スキップ{stats['skipped']}件",
+                f"{title}完了: ワイルドカード{stats['imported']}件 / サムネイル{stats['thumbnails']}件 / スキップ{stats['skipped']}件",
                 6000,
             )
         except Exception as exc:
@@ -4950,10 +4575,7 @@ class MainWindow(QMainWindow):
                 shutil.copy2(backup, temp_name)
                 os.replace(temp_name, dest)
             except Exception:
-                try:
-                    os.unlink(temp_name)
-                except OSError:
-                    pass
+                move_to_trash(temp_name)
                 raise
         except Exception as exc:
             self._show_error("サムネイルの復元", f"復元に失敗しました:\n{exc}")
@@ -5507,8 +5129,7 @@ class MainWindow(QMainWindow):
         try:
             preview_dir = Path(self.settings.thumbnail_root) / PREVIEW_THUMB_SUBDIR
             if preview_dir.exists():
-                import shutil
-                shutil.rmtree(preview_dir, ignore_errors=True)
+                move_to_trash(preview_dir)
         except Exception:
             log.debug("Failed to cleanup preview thumbnails", exc_info=True)
 

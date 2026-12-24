@@ -1417,17 +1417,16 @@ class CharacterTabContent(QWidget):
         return created
 
     def _cleanup_preview_thumbs(self, folder: str, name: str) -> None:
-        """作成完了後、このカード用に一時生成したプレビュー用サムネイルを削除する。
+        """作成完了後、このカード用に一時生成したプレビュー用サムネイルをゴミ箱へ移動する。
         他のカード/タブが同じ保存先フォルダを使っていてもファイル名が name_行番号 で
-        一意なため、このカード分(name_*)だけを安全に削除できる。"""
+        一意なため、このカード分(name_*)だけを安全に移動できる。"""
+        from .repository import move_to_trash
+
         preview_dir = Path(self._settings.thumbnail_root) / PREVIEW_THUMB_SUBDIR / Path(folder).name
         if not preview_dir.exists():
             return
         for f in preview_dir.glob(f"{name}_*.preview.webp"):
-            try:
-                f.unlink()
-            except OSError:
-                pass
+            move_to_trash(f)
 
 
 # ─── ダイアログ本体 ──────────────────────────────────────────────

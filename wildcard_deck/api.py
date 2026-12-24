@@ -19,7 +19,7 @@ from PIL import Image
 from .models import AppSettings, WildcardEntry
 from .repository import ensure_thumbnail_destination
 from .repository import extract_lora_names
-from .repository import backup_existing_thumbnail, thumbnail_backup_destination
+from .repository import backup_existing_thumbnail, move_to_trash, thumbnail_backup_destination
 from .repository import read_text_file
 from .thumbnail_model import lora_names_missing_weights
 
@@ -242,10 +242,7 @@ class ThumbnailApiClient:
                     ) from exc
             os.replace(temp_name, destination)
         except Exception:
-            try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
+            move_to_trash(temp_name)
             raise
         return destination
 

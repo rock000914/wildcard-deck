@@ -5,6 +5,14 @@
 All notable changes to Wildcard Deck are summarized here.
 The full development notes — including implementation details and verification results — are preserved in Japanese in [README.ja.md](README.ja.md).
 
+## Unreleased — 削除処理のゴミ箱統一と仕上げ整理（C2 / B2 / B4 / A6）
+
+- アプリ本体（`wildcard_deck/`）のすべてのファイル・フォルダ削除を共通ヘルパー `repository.move_to_trash`（`QFile.moveToTrash`）へ統一し、`shutil.rmtree` / `unlink` による完全消去をゼロにした（終了時・作成後の一時プレビュー、サムネイル生成／退避／復元の失敗時一時ファイルを含む）。
+- フォルダ削除時にサムネイル退避フォルダ（`_thumb_backup/<folder>`）もゴミ箱へ移動し、カード・フォルダ削除時にお気に入り（`favorites.json`）からも対象パスを自動整理するようにした。
+- C2: カード移動時に移動先で同名衝突がある場合、事前に検出して「スキップ（既定）／別名で移動／上書き（既存をゴミ箱へ）」を選べるようにした。
+- B2: `RandomGenerationDialog` を `wildcard_deck/random_generation_dialog.py` へ分離（`main_window.py` からの re-export で既存互換を維持）。
+- B4 / A6: 未使用の `MainWindow._delete_card` と `WildcardRepository.set_favorite` を整理し、取り込み進行中・完了メッセージの重複表現（「取り込み 取り込み中...」等）を修正した。
+
 ## Unreleased — 生成サービス起動と整合性確認
 
 - サムネイル生成前にAPIの応答を確認し、未起動時は設定したコマンド・作業フォルダ・引数で起動して待機する機能を追加。待機中のキャンセル、時間制限、起動失敗表示に対応。起動したプロセスは既定で終了せず、終了設定を有効にした場合も本アプリが起動したプロセスだけを対象にする。

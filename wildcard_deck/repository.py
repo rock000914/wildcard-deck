@@ -36,6 +36,20 @@ def read_text_file(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def move_to_trash(path: Path | str) -> bool:
+    """ファイルまたはフォルダをゴミ箱へ移動する（完全消去の代替）。"""
+    target = Path(path)
+    try:
+        if not target.exists():
+            return False
+        if hasattr(QFile, "moveToTrash"):
+            return bool(QFile.moveToTrash(str(target)))
+        return False
+    except Exception:
+        log.debug("Failed to move path to trash: %s", target, exc_info=True)
+        return False
+
+
 class _ClosingConnection(sqlite3.Connection):
     def __exit__(self, exc_type, exc_value, traceback):
         try:
@@ -244,10 +258,7 @@ def backup_existing_thumbnail(destination: Path, backup_destination: Path) -> Pa
         shutil.copy2(destination, temp_name)
         os.replace(temp_name, backup_destination)
     except Exception:
-        try:
-            os.unlink(temp_name)
-        except OSError:
-            pass
+        move_to_trash(temp_name)
         raise
     return backup_destination
 
@@ -668,33 +679,6 @@ class WildcardRepository:
         atomic_write_text(sidecar_path, json.dumps(sidecar_data, ensure_ascii=False, indent=2))
         return self.refresh_entry(settings, txt_path)
 
-    def set_favorite(self, settings: AppSettings, entry: WildcardEntry, is_favorite: bool) -> None:
-        entry.is_favorite = is_favorite
-        txt_path = Path(entry.abs_path)
-        sidecar_path = sidecar_metadata_path(txt_path)
-        sidecar_data = {}
-        if sidecar_path.exists():
-            try:
-                sidecar_data = json.loads(sidecar_path.read_text(encoding="utf-8"))
-                if not isinstance(sidecar_data, dict):
-                    sidecar_data = {}
-            except Exception:
-                sidecar_data = {}
-        sidecar_data["is_favorite"] = is_favorite
-        try:
-            sidecar_path.parent.mkdir(parents=True, exist_ok=True)
-            sidecar_path.write_text(json.dumps(sidecar_data, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            log.debug("Failed to write sidecar for favorite: %s", sidecar_path, exc_info=True)
-
-        sidecar_mtime = sidecar_path.stat().st_mtime if sidecar_path.exists() else 0.0
-        file_mtime = txt_path.stat().st_mtime if txt_path.exists() else 0.0
-        thumb_path = self.resolve_thumbnail_path(settings, txt_path)
-        thumb_mtime = thumb_path.stat().st_mtime if thumb_path else 0.0
-
-        with self._connect() as con:
-            self._upsert(con, entry, file_mtime, sidecar_mtime, thumb_mtime)
-
     def refresh_entry(self, settings: AppSettings, txt_path: Path) -> WildcardEntry:
         file_mtime = txt_path.stat().st_mtime
         sidecar_path = sidecar_metadata_path(txt_path)
@@ -710,62 +694,146 @@ class WildcardRepository:
         with self._connect() as con:
             con.execute("DELETE FROM entries WHERE abs_path = ?", (abs_path,))
 
-    def move_entry(self, settings: AppSettings, entry: WildcardEntry, dest_folder: str) -> WildcardEntry:
-        """エントリを別フォルダへ移動する。
-
-        H6 修正: 以前は dest_folder が ``../../etc`` のような場合にライブラリ
-        ルート外へ脱出できてしまった。delete_folder と同様に resolve() した
-        上で library_root 配下か検証する。
-        """
-        # dest_folder は POSIX 区切り（"/"）で渡る想定。OS 非依存に合成する。
-        # 【WinError 6 対策】_safe_resolve_path でラップ
+    def _resolve_move_dirs(self, settings: AppSettings, dest_folder: str) -> tuple[str, Path, Path]:
         library_root = _safe_resolve_path(Path(settings.library_root))
         thumbnail_root = _safe_resolve_path(Path(settings.thumbnail_root))
-
-        # ライブラリ外への脱出を防ぐため、dest_folder を POSIX 区切りで分割して
-        # Path(*parts) で合成する。Path(dest_folder) だと Windows でバックスラッシュ
-        # を含む場合に親ディレクトリ参照 ".." が素通ししてしまう。
         clean_folder = dest_folder.strip().replace("\\", "/").strip("/")
         if clean_folder:
             parts = [p for p in clean_folder.split("/") if p not in ("", ".")]
             dest_dir = _safe_resolve_path(library_root / Path(*parts)) if parts else library_root
+            thumb_dest_dir = _safe_resolve_path(thumbnail_root / Path(*parts)) if parts else thumbnail_root
         else:
             dest_dir = library_root
-
+            thumb_dest_dir = thumbnail_root
         if dest_dir != library_root and library_root not in dest_dir.parents:
             raise ValueError("移動先がライブラリ外です。")
+        if thumb_dest_dir != thumbnail_root and thumbnail_root not in thumb_dest_dir.parents:
+            raise ValueError("サムネイル移動先がルート外です。")
+        return clean_folder, dest_dir, thumb_dest_dir
 
+    def _entry_move_conflicts(
+        self,
+        settings: AppSettings,
+        entry: WildcardEntry,
+        dest_dir: Path,
+        thumb_dest_dir: Path,
+        target_stem: str,
+    ) -> tuple[Path, Path, list[tuple[Path, Path]], list[Path]]:
+        thumbnail_root = _safe_resolve_path(Path(settings.thumbnail_root))
         src_txt = Path(entry.abs_path)
         src_sidecar = sidecar_metadata_path(src_txt)
         src_thumb = Path(entry.thumbnail_path) if entry.thumbnail_path else None
 
-        dest_txt = dest_dir / src_txt.name
+        dest_txt = dest_dir / f"{target_stem}{src_txt.suffix}"
         dest_sidecar = sidecar_metadata_path(dest_txt)
-
-        if dest_txt.exists() and _safe_resolve_path(dest_txt) != _safe_resolve_path(src_txt):
-            raise FileExistsError(f"移動先に同名カードがあります: {dest_txt}")
-        if dest_sidecar.exists() and _safe_resolve_path(dest_sidecar) != _safe_resolve_path(src_sidecar):
-            raise FileExistsError(f"移動先に同名カードのメタデータがあります: {dest_sidecar}")
 
         image_moves: list[tuple[Path, Path]] = []
         if src_thumb and Path(src_thumb).exists():
-            if clean_folder:
-                thumb_dest_dir = _safe_resolve_path(thumbnail_root / Path(*parts))
-            else:
-                thumb_dest_dir = thumbnail_root
-            if thumb_dest_dir != thumbnail_root and thumbnail_root not in thumb_dest_dir.parents:
-                raise ValueError("サムネイル移動先がルート外です。")
             gallery_names = build_thumbnail_gallery_index(
                 thumbnail_folder_listing(thumbnail_root, entry.rel_path)
             ).get(src_txt.stem, [])
-            image_moves = [
-                (Path(src_thumb).parent / name, thumb_dest_dir / name)
-                for name in (gallery_names or [Path(src_thumb).name])
-            ]
-            collisions = [dest for source, dest in image_moves
-                          if source.exists() and dest.exists() and _safe_resolve_path(source) != _safe_resolve_path(dest)]
-            if collisions:
-                raise FileExistsError(f"移動先に同名サムネイルがあります: {collisions[0]}")
+            for name in (gallery_names or [Path(src_thumb).name]):
+                suffix = name[len(src_txt.stem):] if name.lower().startswith(src_txt.stem.lower()) else Path(name).suffix
+                image_moves.append((Path(src_thumb).parent / name, thumb_dest_dir / f"{target_stem}{suffix}"))
+
+        conflicts: list[Path] = []
+        if dest_txt.exists() and _safe_resolve_path(dest_txt) != _safe_resolve_path(src_txt):
+            conflicts.append(dest_txt)
+        if dest_sidecar.exists() and _safe_resolve_path(dest_sidecar) != _safe_resolve_path(src_sidecar):
+            conflicts.append(dest_sidecar)
+        for source, dest in image_moves:
+            if source.exists() and dest.exists() and _safe_resolve_path(source) != _safe_resolve_path(dest):
+                conflicts.append(dest)
+        return dest_txt, dest_sidecar, image_moves, conflicts
+
+    def find_move_conflicts(
+        self,
+        settings: AppSettings,
+        entries: list[WildcardEntry],
+        dest_folder: str,
+    ) -> list[WildcardEntry]:
+        """C2: 移動先に同名ファイルが存在するエントリを事前に列挙する。"""
+        _clean_folder, dest_dir, thumb_dest_dir = self._resolve_move_dirs(settings, dest_folder)
+        conflicting: list[WildcardEntry] = []
+        for entry in entries:
+            _dest_txt, _dest_sidecar, _moves, conflicts = self._entry_move_conflicts(
+                settings, entry, dest_dir, thumb_dest_dir, Path(entry.abs_path).stem
+            )
+            if conflicts:
+                conflicting.append(entry)
+        return conflicting
+
+    def move_entry(
+        self,
+        settings: AppSettings,
+        entry: WildcardEntry,
+        dest_folder: str,
+        *,
+        conflict_policy: str = "error",
+    ) -> WildcardEntry | None:
+        """エントリを別フォルダへ移動する。
+
+        H6 修正: ライブラリルート外への脱出を検証する。
+        C2 拡張: conflict_policy で同名衝突時の挙動を選べる
+        （"error" / "skip" / "rename" / "overwrite"）。
+        "overwrite" でも既存ファイルは完全消去せずゴミ箱へ移動する。
+        """
+        if conflict_policy not in ("error", "skip", "rename", "overwrite"):
+            raise ValueError(f"不正な conflict_policy です: {conflict_policy}")
+
+        thumbnail_root = _safe_resolve_path(Path(settings.thumbnail_root))
+        clean_folder, dest_dir, thumb_dest_dir = self._resolve_move_dirs(settings, dest_folder)
+
+        src_txt = Path(entry.abs_path)
+        src_sidecar = sidecar_metadata_path(src_txt)
+        target_stem = src_txt.stem
+        dest_txt, dest_sidecar, image_moves, conflicts = self._entry_move_conflicts(
+            settings, entry, dest_dir, thumb_dest_dir, target_stem
+        )
+
+        if conflicts:
+            if conflict_policy == "error":
+                first = conflicts[0]
+                if first == dest_txt:
+                    raise FileExistsError(f"移動先に同名カードがあります: {dest_txt}")
+                if first == dest_sidecar:
+                    raise FileExistsError(f"移動先に同名カードのメタデータがあります: {dest_sidecar}")
+                raise FileExistsError(f"移動先に同名サムネイルがあります: {first}")
+            if conflict_policy == "skip":
+                return None
+            if conflict_policy == "rename":
+                suffix_index = 2
+                while True:
+                    candidate_stem = f"{src_txt.stem}_{suffix_index}"
+                    dest_txt, dest_sidecar, image_moves, cand_conflicts = self._entry_move_conflicts(
+                        settings, entry, dest_dir, thumb_dest_dir, candidate_stem
+                    )
+                    cand_rel = f"{clean_folder}/{dest_txt.name}" if clean_folder else dest_txt.name
+                    cand_backup = thumbnail_backup_destination(thumbnail_root, cand_rel)
+                    if not cand_conflicts and not cand_backup.exists():
+                        target_stem = candidate_stem
+                        break
+                    suffix_index += 1
+            elif conflict_policy == "overwrite":
+                dest_rel = f"{clean_folder}/{dest_txt.name}" if clean_folder else dest_txt.name
+                existing_gallery = build_thumbnail_gallery_index(
+                    thumbnail_folder_listing(thumbnail_root, dest_rel)
+                ).get(target_stem, [])
+                trash_targets: list[Path] = [
+                    dest_txt,
+                    dest_sidecar,
+                    *(thumb_dest_dir / name for name in existing_gallery),
+                    thumbnail_backup_destination(thumbnail_root, dest_rel),
+                ]
+                seen_keys: set[str] = set()
+                for target in trash_targets:
+                    key = os.path.normcase(str(target))
+                    if key in seen_keys or not target.exists():
+                        continue
+                    seen_keys.add(key)
+                    if not move_to_trash(target):
+                        raise OSError(f"既存ファイルをゴミ箱へ移動できませんでした: {target}")
+                self.delete_entry(_safe_resolve(dest_txt))
 
         dest_dir.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src_txt), str(dest_txt))
@@ -773,14 +841,7 @@ class WildcardRepository:
         if src_sidecar.exists():
             shutil.move(str(src_sidecar), str(dest_sidecar))
 
-        if src_thumb and Path(src_thumb).exists():
-            # サムネ側も同じくライブラリ（サムネイルルート）配下に制限する
-            if clean_folder:
-                thumb_dest_dir = _safe_resolve_path(thumbnail_root / Path(*parts))
-            else:
-                thumb_dest_dir = thumbnail_root
-            if thumb_dest_dir != thumbnail_root and thumbnail_root not in thumb_dest_dir.parents:
-                raise ValueError("サムネイル移動先がルート外です。")
+        if image_moves:
             thumb_dest_dir.mkdir(parents=True, exist_ok=True)
             for source_image, destination_image in image_moves:
                 if source_image.exists():
@@ -789,7 +850,7 @@ class WildcardRepository:
         # C4: サムネイル退避も移動先へ追随させる（取り残すと同名カード再作成時に誤って復元される）
         src_backup = thumbnail_backup_destination(thumbnail_root, entry.rel_path)
         if src_backup.exists():
-            new_rel = f"{clean_folder}/{src_txt.name}" if clean_folder else src_txt.name
+            new_rel = f"{clean_folder}/{dest_txt.name}" if clean_folder else dest_txt.name
             dest_backup = thumbnail_backup_destination(thumbnail_root, new_rel)
             dest_backup.parent.mkdir(parents=True, exist_ok=True)
             os.replace(src_backup, dest_backup)
@@ -807,6 +868,7 @@ class WildcardRepository:
         thumbnail_root = _safe_resolve_path(Path(settings.thumbnail_root))
         target_folder = _safe_resolve_path(library_root / Path(folder_rel_path))
         target_thumbnails = _safe_resolve_path(thumbnail_root / Path(folder_rel_path))
+        target_backups = _safe_resolve_path(thumbnail_root / THUMB_BACKUP_SUBDIR / Path(folder_rel_path))
 
         if library_root not in target_folder.parents:
             raise ValueError("削除対象がライブラリ外です。")
@@ -816,10 +878,16 @@ class WildcardRepository:
         wildcard_count = sum(1 for _ in target_folder.rglob("*.txt"))
         thumbnail_count = sum(1 for _ in target_thumbnails.rglob("*")) if target_thumbnails.exists() else 0
 
-        if not QFile.moveToTrash(str(target_folder)):
+        if not move_to_trash(target_folder):
             raise OSError(f"フォルダをゴミ箱へ移動できませんでした: {target_folder}")
-        if target_thumbnails.exists() and not QFile.moveToTrash(str(target_thumbnails)):
+        if target_thumbnails.exists() and not move_to_trash(target_thumbnails):
             raise OSError(f"サムネイルフォルダをゴミ箱へ移動できませんでした: {target_thumbnails}")
+        if (
+            target_backups.exists()
+            and thumbnail_root in target_backups.parents
+            and not move_to_trash(target_backups)
+        ):
+            raise OSError(f"サムネイル退避フォルダをゴミ箱へ移動できませんでした: {target_backups}")
 
         return {"wildcards": wildcard_count, "thumbnails": thumbnail_count}
 
