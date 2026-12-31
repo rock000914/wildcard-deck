@@ -13,11 +13,11 @@ from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionViewItem, QStyle
 
 from . import theme
 from .models import WildcardEntry
-from .repository import build_thumbnail_gallery_index, thumbnail_folder_listing
+from .repository import build_thumbnail_gallery_index, lookup_thumbnail_gallery, thumbnail_folder_listing
 from .thumbnail_workers import (ThumbnailLoadSignals, ThumbnailLoadTask,
                                 decode_cover_image)
 
-CARD_FRAME_PADDING = 14
+CARD_FRAME_PADDING = 18
 
 # 2枚目以降へめくるアニメーションの1回ぶん時間。短すぎると「切り替わった」
 # ことが読めず、長すぎると連続ダブルクリックが詰まる。
@@ -224,30 +224,72 @@ def render_placeholder_pixmap(thumbnail_size: int) -> QPixmap:
     width = max(80, thumbnail_size)
     height = int(width * theme.CARD_ICON_RATIO)
     pixmap = QPixmap(width, height)
-    pixmap.fill(QColor(theme.APP_BG))
+    pixmap.fill(QColor(theme.PANEL_SIDE))
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.Antialiasing)
-    painter.setPen(Qt.NoPen)
-    painter.setBrush(QColor(theme.PANEL_SIDE))
-    painter.drawRoundedRect(4, 4, width - 8, height - 8, theme.RADIUS_CARD, theme.RADIUS_CARD)
-    painter.setPen(QPen(QColor(theme.TEXT_MUTED)))
-    font = painter.font()
-    font.setPointSize(max(8, min(14, width // 10)))
-    font.setBold(True)
+    inset = 10
+    inner = QRectF(inset, inset, max(16, width - inset * 2), max(16, height - inset * 2))
+    dash = QPen(QColor(theme.BORDER_STRONG), 1.0, Qt.DashLine)
+    painter.setPen(dash)
+    painter.setBrush(QColor(theme.APP_BG))
+    painter.drawRoundedRect(inner, theme.RADIUS_CONTROL, theme.RADIUS_CONTROL)
+
+    # 中央に控えめな画像アイコン（額縁＋山＋太陽）を描く
+    icon_s = max(20, min(42, width // 5))
+    cx = width / 2.0
+    cy = height / 2.0 - max(8, icon_s // 3)
+    box = QRectF(cx - icon_s / 2.0, cy - icon_s * 0.42, icon_s, icon_s * 0.84)
+    icon_pen = QPen(QColor(theme.TEXT_SUBTLE), 1.4)
+    icon_pen.setJoinStyle(Qt.RoundJoin)
+    icon_pen.setCapStyle(Qt.RoundCap)
+    painter.setPen(icon_pen)
+    painter.setBrush(Qt.NoBrush)
+    painter.drawRoundedRect(box, 4.0, 4.0)
+    # 太陽
+    sun_r = max(2.0, icon_s * 0.09)
+    painter.drawEllipse(QRectF(box.left() + icon_s * 0.22, box.top() + icon_s * 0.18, sun_r * 2, sun_r * 2))
+    # 山の稜線
+    painter.drawLine(
+        int(box.left() + icon_s * 0.14), int(box.bottom() - icon_s * 0.18),
+        int(box.left() + icon_s * 0.44), int(box.top() + icon_s * 0.48),
+    )
+    painter.drawLine(
+        int(box.left() + icon_s * 0.44), int(box.top() + icon_s * 0.48),
+        int(box.left() + icon_s * 0.62), int(box.bottom() - icon_s * 0.30),
+    )
+    painter.drawLine(
+        int(box.left() + icon_s * 0.56), int(box.bottom() - icon_s * 0.36),
+        int(box.left() + icon_s * 0.72), int(box.top() + icon_s * 0.42),
+    )
+    painter.drawLine(
+        int(box.left() + icon_s * 0.72), int(box.top() + icon_s * 0.42),
+        int(box.right() - icon_s * 0.12), int(box.bottom() - icon_s * 0.18),
+    )
+
+    painter.setPen(QColor(theme.TEXT_SUBTLE))
+    font = QFont(painter.font())
+    font.setPixelSize(max(10, min(12, width // 16)))
     painter.setFont(font)
-    painter.drawText(pixmap.rect(), Qt.AlignCenter, "NO\nTHUMB")
+    label_rect = QRectF(inner.left() + 4, box.bottom() + 8, inner.width() - 8, 22)
+    painter.drawText(label_rect, Qt.AlignHCenter | Qt.AlignTop, "No Image")
     painter.end()
     return pixmap
 
 
-def wrap_text_lines(text: str, metrics: QFontMetrics, width: int, max_lines: int = 2) -> list[str]:
+def wrap_text_lines(
+    text: str,
+    metrics: QFontMetrics,
+    width: int,
+    max_lines: int = 2,
+    font: QFont | None = None,
+) -> list[str]:
     compact = " ".join(text.split())
     if not compact:
         return [""]
     if width <= 8:
         return [metrics.elidedText(compact, Qt.ElideRight, 8)]
 
-    layout = QTextLayout(compact, metrics.font())
+    layout = QTextLayout(compact, font if font is not None else QFont())
     layout.beginLayout()
 
     lines: list[str] = []
@@ -285,6 +327,7 @@ class CardFlip(QObject):
         self.incoming = incoming
         self.incoming_pixmap = QPixmap.fromImage(incoming)
         self._progress = 0.0
+        self._stopped = False
         self._anim = QPropertyAnimation(self, b"progress", self)
         self._anim.setDuration(FLIP_DURATION_MS)
         self._anim.setStartValue(0.0)
@@ -304,15 +347,34 @@ class CardFlip(QObject):
     def start(self) -> None:
         self._anim.start()
 
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            self._anim.valueChanged.disconnect(self._on_value)
+        except Exception:
+            pass
+        try:
+            self._anim.finished.disconnect(self._on_done)
+        except Exception:
+            pass
+        self._anim.stop()
+        self.deleteLater()
+
     def _on_value(self, _value) -> None:
+        if self._stopped:
+            return
         model = self.parent()
         if isinstance(model, ThumbnailListModel):
             model.repaint_flip(self.rel_path)
 
     def _on_done(self) -> None:
+        if self._stopped:
+            return
         model = self.parent()
         if isinstance(model, ThumbnailListModel):
-            model.finish_flip(self.rel_path)
+            model.finish_flip(self.rel_path, self)
 
     def pixmap_for(self, size: QSize) -> QPixmap | None:
         t = self._progress
@@ -370,11 +432,11 @@ class ThumbnailListModel(QAbstractListModel):
         # 新しいロードを開始するたびにインクリメントされ、古いタスクの結果は破棄される。
         # これにより「サムネイル生成前に起動した古いタスクが新画像を上書きする」問題を解消する。
         self._load_tokens: dict[tuple[str, int], int] = {}
+        self._next_token: int = 0
         # 【保護パス】set_icon_directly でキャッシュに格納した rel_path。
-        # 一定時間（3秒間）は clear_cache_for_path や force_reload_all での
-        # キャッシュ削除から保護される。これにより、サムネイル生成後に遅延
-        # シグナル等でキャッシュが消されるのを確実に防ぐ。
-        self._protected_paths: dict[str, float] = {}  # rel_path -> expire_timestamp
+        # 一定時間（3秒間）は clear_cache_for_path(force=False) での
+        # キャッシュ削除から保護される。monotonic 時刻を使用。
+        self._protected_paths: dict[str, float] = {}  # rel_path -> expire_monotonic
         # 【方針B】row_by_path のキーは rel_path（環境非依存）。
         self.row_by_path: dict[str, int] = {}
         # L8 修正: グローバル QThreadPool を直接 setMaxThreadCount すると
@@ -396,6 +458,20 @@ class ThumbnailListModel(QAbstractListModel):
         self.gallery_listing_provider = None  # relフォルダ -> list[str]
         self.flips: dict[str, CardFlip] = {}
 
+    def _bump_token(self, key: tuple[str, int]) -> int:
+        self._next_token += 1
+        self._load_tokens[key] = self._next_token
+        return self._next_token
+
+    def _stop_flip(self, rel_path: str) -> None:
+        flip = self.flips.pop(rel_path, None)
+        if flip is not None:
+            flip.stop()
+
+    def _stop_all_flips(self) -> None:
+        for rel_path in list(self.flips.keys()):
+            self._stop_flip(rel_path)
+
     def set_entries(self, entries: list[WildcardEntry]) -> None:
         # 【方針B】リスト同一性判定・row_by_path 構築ともに rel_path をキーに使う。
         # abs_path は OS・resolve() の有無で表記ゆれするため、同値判定に不適。
@@ -405,15 +481,29 @@ class ThumbnailListModel(QAbstractListModel):
             changed_rows: list[int] = []
             for i, entry in enumerate(entries):
                 old = self.entries[i]
-                fields_changed = (old.thumbnail_path != entry.thumbnail_path
-                        or old.first_line != entry.first_line
-                        or old.has_thumbnail != entry.has_thumbnail
-                        or old.stem != entry.stem)
+                thumb_changed = (
+                    old.thumbnail_path != entry.thumbnail_path
+                    or old.has_thumbnail != entry.has_thumbnail
+                )
+                fields_changed = (
+                    thumb_changed
+                    or old.first_line != entry.first_line
+                    or old.stem != entry.stem
+                    or old.lora_names != entry.lora_names
+                    or old.is_favorite != entry.is_favorite
+                    or old.custom_tags != entry.custom_tags
+                )
                 previously_failed = self._has_failed_thumbnail(entry.rel_path)
                 if fields_changed or previously_failed:
-                    key = (entry.rel_path, self.thumbnail_size)
-                    if key not in self.icon_cache:
-                        self.clear_cache_for_path(entry.rel_path)
+                    if thumb_changed:
+                        # サムネイル削除・差替時は既存 icon_cache も確実に破棄する
+                        self._stop_flip(entry.rel_path)
+                        self.invalidate_gallery(entry.rel_path)
+                        self.clear_cache_for_path(entry.rel_path, force=True)
+                    elif previously_failed:
+                        key = (entry.rel_path, self.thumbnail_size)
+                        if key not in self.icon_cache:
+                            self.clear_cache_for_path(entry.rel_path)
                     self.entries[i] = entry
                     changed_rows.append(i)
             if changed_rows:
@@ -421,6 +511,9 @@ class ThumbnailListModel(QAbstractListModel):
                 last = self.index(changed_rows[-1], 0)
                 self.dataChanged.emit(first, last, [Qt.DecorationRole, Qt.DisplayRole, Qt.SizeHintRole])
             return
+        self._stop_all_flips()
+        self._gallery_cache.clear()
+        self._folder_index.clear()
         self.beginResetModel()
         self.entries = list(entries)
         self.row_by_path = {entry.rel_path: index for index, entry in enumerate(self.entries)}
@@ -431,7 +524,7 @@ class ThumbnailListModel(QAbstractListModel):
 
     def _is_protected(self, rel_path: str) -> bool:
         """指定 rel_path が保護期間内かどうかを判定し、期限切れのエントリをクリーンアップする。"""
-        now = time.time()
+        now = time.monotonic()
         expire = self._protected_paths.get(rel_path)
         if expire is None:
             return False
@@ -441,31 +534,21 @@ class ThumbnailListModel(QAbstractListModel):
         return True
 
     def force_reload_all(self) -> None:
-        """全キャッシュをクリアし、全行の dataChanged を発火して強制再描画する。"""
-        # 保護パスのキャッシュは保持し、それ以外をクリア
-        protected_set: set[str] = set()
-        now = time.time()
-        for path, expire in list(self._protected_paths.items()):
-            if now < expire:
-                protected_set.add(path)
-            else:
-                del self._protected_paths[path]
-
-        self.icon_cache = OrderedDict(
-            (key, value) for key, value in self.icon_cache.items()
-            if key[0] in protected_set
-        )
-        self.pending_loads = {key for key in self.pending_loads if key[0] in protected_set}
-        self.failed_keys = {key for key in self.failed_keys if key[0] in protected_set}
-        self._last_attempt = {key: ts for key, ts in self._last_attempt.items() if key[0] in protected_set}
-        self._auto_retry_counts = {key: c for key, c in self._auto_retry_counts.items() if key[0] in protected_set}
+        """全キャッシュをクリアし、全行の dataChanged を発火して強制再描画する（明示的 F5）。"""
+        self._stop_all_flips()
+        self._protected_paths.clear()
+        self.icon_cache.clear()
+        self.pending_loads.clear()
+        self.failed_keys.clear()
+        self._last_attempt.clear()
+        self._auto_retry_counts.clear()
         for key in list(self._load_tokens.keys()):
-            if key[0] not in protected_set:
-                self._load_tokens[key] = self._load_tokens[key] + 1
+            self._bump_token(key)
         # F5 は「エクスプローラー側でサムネイルを増減した」後の再評価にも使うので、
-        # 2枚目以降のフォルダ一覧も組み直す（枚ずれ防止）
+        # 2枚目以降のフォルダ一覧と表示枚目も組み直す（枚ずれ防止）
         self._folder_index.clear()
         self._gallery_cache.clear()
+        self.variant_index.clear()
         if self.entries:
             first = self.index(0, 0)
             last = self.index(len(self.entries) - 1, 0)
@@ -474,6 +557,7 @@ class ThumbnailListModel(QAbstractListModel):
     def set_thumbnail_size(self, size: int) -> None:
         if self.thumbnail_size == size:
             return
+        self._stop_all_flips()
         self.thumbnail_size = size
         self.icon_cache.clear()
         self.placeholder_cache.clear()
@@ -481,60 +565,46 @@ class ThumbnailListModel(QAbstractListModel):
         self.failed_keys.clear()
         self._last_attempt.clear()
         self._auto_retry_counts.clear()
-        self._load_tokens.clear()
+        # _load_tokens はリセットせず、単調増加カウンタで旧サイズ完了を確実に破棄する
+        for key in list(self._load_tokens.keys()):
+            self._bump_token(key)
         self._protected_paths.clear()
         if self.entries:
             self.dataChanged.emit(self.index(0, 0), self.index(len(self.entries) - 1, 0), [Qt.DecorationRole, Qt.SizeHintRole])
 
-    def clear_cache_for_path(self, rel_path: str) -> None:
+    def clear_cache_for_path(self, rel_path: str, *, force: bool = False) -> None:
         # 【方針B】rel_path をキーにキャッシュ削除。
-        # 【保護パス】set_icon_directly で最近格納された rel_path は
-        # キャッシュ削除から保護する（サムネイル生成直後の保護）
-        if self._is_protected(rel_path):
+        if force:
+            self._protected_paths.pop(rel_path, None)
+        elif self._is_protected(rel_path):
             return
         self.icon_cache = OrderedDict((key, value) for key, value in self.icon_cache.items() if key[0] != rel_path)
         self.pending_loads = {key for key in self.pending_loads if key[0] != rel_path}
         self.failed_keys = {key for key in self.failed_keys if key[0] != rel_path}
         self._last_attempt = {key: ts for key, ts in self._last_attempt.items() if key[0] != rel_path}
         self._auto_retry_counts = {key: c for key, c in self._auto_retry_counts.items() if key[0] != rel_path}
-        # 【レースコンディション修正】トークンをインクリメントして、
-        # この rel_path に対する全ての古いタスクの結果を無効化する。
         for key in list(self._load_tokens.keys()):
             if key[0] == rel_path:
-                self._load_tokens[key] = self._load_tokens[key] + 1
+                self._bump_token(key)
 
     def replace_entry(self, updated: WildcardEntry) -> None:
         # 【方針B】rel_path をキーに行を検索。
         row = self.row_by_path.get(updated.rel_path)
         if row is None or row >= len(self.entries):
             return
+        self._stop_flip(updated.rel_path)
         self.entries[row] = updated
         self.row_by_path[updated.rel_path] = row
-        # キャッシュをクリアして再ロードさせる（beginResetModelは選択を解除するので避ける）
-        self.clear_cache_for_path(updated.rel_path)
+        # 明示的差し替え・復元時は保護解除＋ギャラリー無効化＋キャッシュクリア
+        self.invalidate_gallery(updated.rel_path)
+        self.clear_cache_for_path(updated.rel_path, force=True)
         index = self.index(row, 0)
         self.dataChanged.emit(index, index, [Qt.DecorationRole, Qt.DisplayRole, Qt.SizeHintRole])
 
-    def set_icon_directly(self, rel_path: str, image: QImage) -> None:
+    def set_icon_directly(self, rel_path: str, image: QImage, *, protect: bool = True) -> None:
         """生成直後のサムネイルを同期的に icon_cache へ格納し、即座に dataChanged を発火する。
 
-        【根本修正（方針B）】サムネイル生成後に非同期 ThumbnailLoadTask 経由でカードが
-        更新されない問題に対し、生成完了コールバック内でファイルを同期的に
-        読み込み、このメソッドで直接キャッシュへ格納する。
-        これにより非同期パイプラインの遅延や失敗に依存せず、即座にカードが
-        新しいサムネイルを表示する。
-
-        また、トークンをインクリメントすることで、進行中の古い ThumbnailLoadTask
-        が完了してもその結果（旧画像）がキャッシュを上書きしないようにする。
-
-        【保護パス】このメソッドで格納した rel_path は3秒間保護され、
-        clear_cache_for_path や force_reload_all での削除から保護される。
-        これにより、サムネイル生成後に遅延シグナル等でキャッシュが
-        消されるのを確実に防ぐ。
-
-        【方針B】引数は abs_path ではなく rel_path（環境非依存）。
-        これにより _build_entry と _portable_abs_path の表記ゆれを気にせず
-        常に正しい行へキャッシュを格納できる。
+        `protect=True` の場合のみ3秒間保護する（カードめくり完了時は `protect=False`）。
         """
         key = (rel_path, self.thumbnail_size)
         self.failed_keys.discard(key)
@@ -542,9 +612,9 @@ class ThumbnailListModel(QAbstractListModel):
         self._auto_retry_counts.pop(key, None)
         self.pending_loads.discard(key)
         # トークンをインクリメント → 古いタスクの結果は破棄される
-        self._load_tokens[key] = self._load_tokens.get(key, 0) + 1
-        # 保護パスに登録（3秒間）
-        self._protected_paths[rel_path] = time.time() + 3.0
+        self._bump_token(key)
+        if protect:
+            self._protected_paths[rel_path] = time.monotonic() + 3.0
         icon = QIcon(QPixmap.fromImage(image))
         self.icon_cache[key] = icon
         self.icon_cache.move_to_end(key)
@@ -583,9 +653,16 @@ class ThumbnailListModel(QAbstractListModel):
                 index = build_thumbnail_gallery_index(names)
                 self._folder_index[folder] = index
             base = root if not folder else root / folder
-            paths = [str(base / name) for name in index.get(entry.stem, [])]
-        if entry.thumbnail_path and not any(thumbnail_paths_equal(entry.thumbnail_path, p) for p in paths):
-            paths.insert(0, entry.thumbnail_path)
+            paths = [str(base / name) for name in lookup_thumbnail_gallery(index, entry.stem)]
+        if entry.thumbnail_path:
+            existing_pos = next(
+                (i for i, p in enumerate(paths) if thumbnail_paths_equal(entry.thumbnail_path, p)),
+                None,
+            )
+            if existing_pos is None:
+                paths.insert(0, entry.thumbnail_path)
+            elif existing_pos > 0:
+                paths.insert(0, paths.pop(existing_pos))
         self._gallery_cache[entry.rel_path] = paths
         return paths
 
@@ -627,8 +704,14 @@ class ThumbnailListModel(QAbstractListModel):
         incoming = decode_cover_image(target, width, height)
         if incoming.isNull():
             return None
-        cached = self.icon_cache.get((rel_path, self.thumbnail_size))
-        outgoing = cached.pixmap(QSize(width, height)) if cached is not None else QPixmap()
+        prev_flip = self.flips.pop(rel_path, None)
+        outgoing = QPixmap()
+        if prev_flip is not None:
+            outgoing = prev_flip.incoming_pixmap
+            prev_flip.stop()
+        if outgoing.isNull():
+            cached = self.icon_cache.get((rel_path, self.thumbnail_size))
+            outgoing = cached.pixmap(QSize(width, height)) if cached is not None else QPixmap()
         if outgoing.isNull():
             outgoing = self._get_placeholder_icon().pixmap(QSize(width, height))
         self.variant_index[rel_path] = nxt
@@ -645,27 +728,28 @@ class ThumbnailListModel(QAbstractListModel):
         index = self.index(row, 0)
         self.dataChanged.emit(index, index, [Qt.DecorationRole])
 
-    def finish_flip(self, rel_path: str) -> None:
-        flip = self.flips.pop(rel_path, None)
-        if flip is None:
+    def finish_flip(self, rel_path: str, flip: CardFlip | None = None) -> None:
+        current = self.flips.get(rel_path)
+        if current is None:
             return
-        self.set_icon_directly(rel_path, flip.incoming)
+        if flip is not None and current is not flip:
+            return
+        self.flips.pop(rel_path, None)
+        self.set_icon_directly(rel_path, current.incoming, protect=False)
+        current.deleteLater()
 
     def reset_variant(self, rel_path: str) -> None:
         """サムネイル削除/追加時など、枚数の前提が変わったときの初期化。"""
+        self._stop_flip(rel_path)
         self.variant_index.pop(rel_path, None)
         self.invalidate_gallery(rel_path)
 
     def forget_thumbnail(self, rel_path: str) -> None:
-        """キャッシュ・枚数・フォルダ一覧を全部忘れて再ロードさせる。
-
-        `clear_cache_for_path` は set_icon_directly 後の3秒間保護に弾かれるため、
-        「生成直後にめくった→すぐ削除」の順でも旧画像が残る。削除では保護を
-        無視して確実に忘れる必要がある。
-        """
+        """キャッシュ・枚数・フォルダ一覧を全部忘れて再ロードさせる。"""
+        self._stop_flip(rel_path)
         self._protected_paths.pop(rel_path, None)
         self.reset_variant(rel_path)
-        self.clear_cache_for_path(rel_path)
+        self.clear_cache_for_path(rel_path, force=True)
         row = self.row_by_path.get(rel_path)
         if row is not None and row < len(self.entries):
             index = self.index(row, 0)
@@ -734,8 +818,7 @@ class ThumbnailListModel(QAbstractListModel):
         self._last_attempt[key] = time.monotonic()
         # 【レースコンディション修正】トークンをインクリメントして新しいタスクに割り当てる。
         # 古いタスクが完了しても _handle_loaded_thumbnail でトークンが不一致なら破棄される。
-        token = self._load_tokens.get(key, 0) + 1
-        self._load_tokens[key] = token
+        token = self._bump_token(key)
         self.thread_pool.start(
             ThumbnailLoadTask(entry.rel_path, thumbnail_path, self.thumbnail_size, token, self.loader_signals),
             priority,
@@ -857,7 +940,13 @@ class ThumbnailItemDelegate(QStyledItemDelegate):
         text_rect = QRect(rect.left() + 6, icon_rect.bottom() + 10, rect.width() - 12, rect.bottom() - icon_rect.bottom() - 12)
         metrics = QFontMetrics(option.font)
         side_padding = metrics.averageCharWidth()
-        lines = wrap_text_lines(str(index.data(Qt.DisplayRole) or ""), metrics, max(20, text_rect.width() - side_padding * 2), 2)
+        lines = wrap_text_lines(
+            str(index.data(Qt.DisplayRole) or ""),
+            metrics,
+            max(20, text_rect.width() - side_padding * 2),
+            2,
+            font=option.font,
+        )
         painter.setPen(option.palette.color(option.palette.Text))
         line_height = metrics.lineSpacing()
         total_height = len(lines) * line_height
@@ -891,18 +980,18 @@ class ThumbnailCardDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
 
-        rect = option.rect.adjusted(4, 4, -4, -4)
+        rect = option.rect.adjusted(3, 3, -3, -3)
         thumb_width, thumb_height, title_height = self._card_metrics(index)
         is_selected = bool(option.state & QStyle.State_Selected)
         is_hovered = bool(option.state & QStyle.State_MouseOver)
 
-        painter.setPen(Qt.NoPen)
+        painter.setPen(QPen(QColor(theme.BORDER_STRONG if is_hovered else theme.BORDER), 1))
         painter.setBrush(QColor(theme.HOVER_BG) if is_hovered else QColor(theme.CARD_BG))
-        painter.drawRoundedRect(rect, theme.RADIUS_CARD, theme.RADIUS_CARD)
+        painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), theme.RADIUS_CARD, theme.RADIUS_CARD)
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         opt.state = opt.state & ~QStyle.State_Selected & ~QStyle.State_MouseOver
-        opt.rect = rect.adjusted(12, 12, -12, -12)
+        opt.rect = rect.adjusted(6, 6, -6, -6)
         title_text = opt.text
         # 标题は self で2行省略描画する（style の WrapText は高さ超過行を「…」なしで切る）
         opt.text = ""
@@ -933,26 +1022,28 @@ class ThumbnailCardDelegate(QStyledItemDelegate):
         if flip is not None:
             frame = flip.pixmap_for(opt.decorationSize)
             if frame is not None and not frame.isNull():
-                opt.icon = QIcon(_make_rounded_pixmap(frame, 10))
+                if missing:
+                    frame = _make_monochrome_pixmap(frame)
+                opt.icon = QIcon(_make_rounded_pixmap(frame, 6))
         elif not opt.icon.isNull():
             pix = opt.icon.pixmap(opt.decorationSize)
             if not pix.isNull():
                 if missing:
                     pix = _make_monochrome_pixmap(pix)
-                opt.icon = QIcon(_make_rounded_pixmap(pix, 10))
+                opt.icon = QIcon(_make_rounded_pixmap(pix, 6))
         style.drawControl(QStyle.CE_ItemViewItem, opt, painter, option.widget)
 
         if title_text:
             title_font = QFont(painter.font())
-            title_font.setPixelSize(theme.FONT_SIZE)
+            title_font.setPixelSize(theme.SMALL_SIZE + 1 if thumb_width <= 160 else theme.FONT_SIZE)
             painter.setFont(title_font)
             fm = QFontMetrics(title_font)
             line_h = fm.height() + 2
             title_rect = QRect(
                 opt.rect.left(),
-                opt.rect.top() + thumb_height + 2,
+                opt.rect.top() + thumb_height + 6,
                 opt.rect.width(),
-                title_height - 4,
+                max(24, title_height - 10),
             )
             lines = two_line_title(title_text, title_font, title_rect.width())
             y = title_rect.top() + max(0, (title_rect.height() - line_h * len(lines)) // 2)
@@ -972,6 +1063,11 @@ class ThumbnailCardDelegate(QStyledItemDelegate):
             inset = QRectF(rect.adjusted(1, 1, -1, -1))
             painter.drawRoundedRect(inset, theme.RADIUS_CARD - 1, theme.RADIUS_CARD - 1)
 
+        # サムネイル画像が実際に描画される矩形（全オーバーレイの共通基準）
+        thumb_left = opt.rect.left() + max(0, (opt.rect.width() - thumb_width) // 2)
+        thumb_rect = QRect(thumb_left, opt.rect.top(), thumb_width, thumb_height)
+        badge_margin = 6
+
         # サムネイル左上の ill/ani バッジ描画
         try:
             base_map = getattr(model, "lora_base_model_map", None)
@@ -985,24 +1081,28 @@ class ThumbnailCardDelegate(QStyledItemDelegate):
             badge_font.setPixelSize(max(9, min(11, rect.width() // 16)))
             painter.setFont(badge_font)
             badge_fm = QFontMetrics(badge_font)
-            badge_h = 16
-            badge_pad_x = 5
+            badge_h = 18
+            badge_pad_x = 6
             badge_w = badge_fm.horizontalAdvance(badge_text) + badge_pad_x * 2
-            badge_rect = QRect(rect.left() + 6, rect.top() + 6, badge_w, badge_h)
+            badge_rect = QRect(
+                thumb_rect.left() + badge_margin,
+                thumb_rect.top() + badge_margin,
+                badge_w,
+                badge_h,
+            )
             badge_bg = QColor(badge_color)
-            badge_bg.setAlpha(190)
-            painter.setPen(QPen(QColor(theme.APP_BG), 1))
+            badge_bg.setAlpha(215)
+            painter.setPen(QPen(QColor(theme.SHADOW), 1))
             painter.setBrush(badge_bg)
             painter.drawRoundedRect(badge_rect, 4, 4)
-            painter.setPen(QColor(theme.TEXT))
+            painter.setPen(QColor(theme.ACCENT_TEXT))
             painter.drawText(badge_rect, Qt.AlignCenter, badge_text)
-        # 2枚以上持つカードは右下に「2/3」の枚数ピル。めくれるカードが
-        # どれか一目で分からないと、ダブルクリックでめくれること自体が
-        # 発見できない（おまけの機能は存在が見えて初めて使われる）。
+        # 2枚以上持つカードは右下に「2/3」の枚数ピル。
         try:
             pages = model.variant_count(entry) if entry is not None else 0
         except Exception:
             pages = 0
+        page_rect: QRect | None = None
         if pages >= 2:
             page_font = QFont(painter.font())
             page_font.setBold(True)
@@ -1012,59 +1112,61 @@ class ThumbnailCardDelegate(QStyledItemDelegate):
             shown = min(model.current_variant(entry) + 1, pages)
             page_text = f"{shown}/{pages}"
             page_w = page_fm.horizontalAdvance(page_text) + 12
-            page_h = 16
-            thumb_bottom = opt.rect.top() + thumb_height
-            page_rect = QRect(opt.rect.right() - page_w - 6,
-                              max(opt.rect.top() + 6, thumb_bottom - page_h - 6),
-                              page_w, page_h)
+            page_h = 18
+            page_rect = QRect(
+                thumb_rect.right() - page_w - badge_margin,
+                max(thumb_rect.top() + badge_margin, thumb_rect.bottom() - page_h - badge_margin),
+                page_w,
+                page_h,
+            )
             page_bg = QColor(theme.APP_BG)
             page_bg.setAlpha(215)
-            painter.setPen(QPen(QColor(theme.BORDER), 1))
+            painter.setPen(QPen(QColor(theme.BORDER_STRONG), 1))
             painter.setBrush(page_bg)
             painter.drawRoundedRect(page_rect, 4, 4)
-            painter.setPen(QColor(theme.TEXT_MUTED))
+            painter.setPen(QColor(theme.TEXT))
             painter.drawText(page_rect, Qt.AlignCenter, page_text)
-        # 削除済みLoRA参照のカード: 減光は上のモノクロ化で済んでいるので、ここでは
-        # サムネイル左下に LOST ピルを置く（左上=ill/aniバッジ、右上=お気に入り星と
-        # 重なりにくい位置）
+        # 削除済みLoRA参照のカード: サムネイル左下に LOST ピルを置く（狭幅時は右下ピルと重ならないよう上段へ逃がす）
         if missing:
             lost_font = QFont(painter.font())
             lost_font.setBold(True)
             lost_font.setPixelSize(max(9, min(11, rect.width() // 16)))
             painter.setFont(lost_font)
             lost_fm = QFontMetrics(lost_font)
-            lost_h = 16
+            lost_h = 18
             lost_w = lost_fm.horizontalAdvance(LOST_BADGE_LABEL) + 12
-            thumb_bottom = opt.rect.top() + thumb_height
-            lost_rect = QRect(opt.rect.left() + 6,
-                              max(opt.rect.top() + 6, thumb_bottom - lost_h - 6),
-                              lost_w, lost_h)
+            lost_top = max(thumb_rect.top() + badge_margin, thumb_rect.bottom() - lost_h - badge_margin)
+            if page_rect is not None and (thumb_rect.left() + badge_margin + lost_w + 4) > page_rect.left():
+                lost_top = max(thumb_rect.top() + badge_margin, page_rect.top() - lost_h - 4)
+            lost_rect = QRect(
+                thumb_rect.left() + badge_margin,
+                lost_top,
+                lost_w,
+                lost_h,
+            )
             lost_bg = QColor(LOST_BADGE_COLOR)
-            lost_bg.setAlpha(210)
+            lost_bg.setAlpha(220)
             painter.setPen(QPen(QColor(theme.APP_BG), 1))
             painter.setBrush(lost_bg)
             painter.drawRoundedRect(lost_rect, 4, 4)
             painter.setPen(QColor(theme.APP_BG))
             painter.drawText(lost_rect, Qt.AlignCenter, LOST_BADGE_LABEL)
-        # お気に入り星マークの描画
+        # お気に入り星マークの描画（サムネイル右上）
         abs_path = index.data(Qt.UserRole)
         favorite_paths: set[str] | None = getattr(model, "favorite_paths", None)
         if favorite_paths is not None and abs_path in favorite_paths:
-            star_size = max(14, rect.width() // 8)
-            star_x = rect.right() - star_size - 6
-            star_y = rect.top() + 6
+            star_size = max(18, min(24, rect.width() // 10))
+            star_x = thumb_rect.right() - star_size - badge_margin
+            star_y = thumb_rect.top() + badge_margin
             star_rect = QRect(star_x, star_y, star_size, star_size)
-            # 影（可読性向上）
             painter.setPen(QPen(QColor(theme.SHADOW), 1))
             painter.setBrush(QColor(theme.SHADOW_SOFT))
             painter.drawEllipse(star_rect.adjusted(1, 1, 1, 1))
-            # 星の円形バッジ
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(theme.PANEL_MAIN))
             painter.drawEllipse(star_rect)
-            # 星テキスト
             star_font = painter.font()
-            star_font.setPixelSize(max(10, star_size - 3))
+            star_font.setPixelSize(max(11, star_size - 5))
             painter.setFont(star_font)
             painter.setPen(QColor(theme.FAVORITE))
             painter.drawText(star_rect, Qt.AlignCenter, "★")

@@ -73,6 +73,8 @@ class AppSettings:
     new_wildcard_custom_tabs: list[dict] = field(default_factory=list)
     # 検索履歴（直近10件、新規順）。UI状態として ui_state.json へ保存する（config.json には書かない）
     search_history: list[str] = field(default_factory=list, metadata={"store": "ui"})
+    # サムネイル生成ダイアログの前回選択条件（ui_state.json に永続化）
+    thumb_gen_options: dict = field(default_factory=dict, metadata={"store": "ui"})
 
     @classmethod
     def default(cls, app_dir: Path) -> "AppSettings":

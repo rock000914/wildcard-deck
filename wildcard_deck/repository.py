@@ -7,9 +7,11 @@ import shutil
 import os
 import sqlite3
 import tempfile
+import uuid
 from pathlib import Path
 import time
 from datetime import datetime
+from PIL import Image
 from PySide6.QtCore import QFile
 
 log = logging.getLogger(__name__)
@@ -113,14 +115,60 @@ def sidecar_metadata_path(txt_path: Path) -> Path:
     return txt_path.with_suffix(txt_path.suffix + ".wcm.json")
 
 
+_SAFE_REPLACE_DELAYS = (0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.5)
+
+
+def safe_replace(src: Path | str, dst: Path | str, *, retries: int = 8) -> None:
+    """Windows のクラウド同期（Google Drive 等）やウイルス対策の瞬間ロック（WinError 32 / 5）を
+    短いバックオフ付きリトライで回避しつつ os.replace を実行する。"""
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            is_lock = isinstance(exc, PermissionError) or winerr in (5, 32)
+            if not is_lock or attempt == attempts - 1:
+                raise
+            delay = _SAFE_REPLACE_DELAYS[min(attempt, len(_SAFE_REPLACE_DELAYS) - 1)]
+            time.sleep(delay)
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp_name, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            safe_replace(temp_name, path)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if not (isinstance(exc, PermissionError) or winerr in (5, 32)):
+                raise
+            # Google Drive 等がリネーム置換を拒否する場合（FILE_SHARE_WRITE のみ許可）は
+            # 直接上書きへフォールバックし、一時ファイルはベストエフォートでゴミ箱へ移す
+            log.warning("atomic_write_text replace locked (%s); falling back to direct write: %s", exc, path)
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if Path(temp_name).exists():
+                try:
+                    move_to_trash(temp_name)
+                except Exception:
+                    log.debug("一時ファイルをゴミ箱へ移動できませんでした: %s", temp_name, exc_info=True)
+    except Exception:
+        if Path(temp_name).exists():
+            try:
+                move_to_trash(temp_name)
+            except Exception:
+                pass
+        raise
 
 
 def strip_lora_tags(text: str) -> str:
@@ -256,7 +304,7 @@ def backup_existing_thumbnail(destination: Path, backup_destination: Path) -> Pa
     os.close(fd)
     try:
         shutil.copy2(destination, temp_name)
-        os.replace(temp_name, backup_destination)
+        safe_replace(temp_name, backup_destination)
     except Exception:
         move_to_trash(temp_name)
         raise
@@ -318,6 +366,29 @@ def build_thumbnail_gallery_index(names: list[str]) -> dict[str, list[str]]:
     }
 
 
+def lookup_thumbnail_gallery(index: dict[str, list[str]], stem: str) -> list[str]:
+    """大文字小文字差を吸収してギャラリー画像名列を取得する（Windows 対策）。"""
+    exact = index.get(stem)
+    stem_cf = stem.casefold()
+    merged: list[str] = []
+    seen: set[str] = set()
+    if exact:
+        for name in exact:
+            key = name.casefold()
+            if key not in seen:
+                seen.add(key)
+                merged.append(name)
+    for key_stem, names in index.items():
+        if key_stem == stem or key_stem.casefold() != stem_cf:
+            continue
+        for name in names:
+            key = name.casefold()
+            if key not in seen:
+                seen.add(key)
+                merged.append(name)
+    return merged
+
+
 def next_gallery_slot(thumbnail_root: Path, rel_path: str | Path) -> Path:
     """2枚目以降の次の空きスロット（``{stem}.g{N}.webp``）を返す。"""
     rel = Path(rel_path)
@@ -360,9 +431,10 @@ class WildcardRepository:
         journal_mode は永続設定なので初回のみで済む。その他の PRAGMA は
         接続スコープなので毎回設定する（H2 修正）。
         """
-        connection = sqlite3.connect(self.db_path, factory=_ClosingConnection)
+        connection = sqlite3.connect(self.db_path, timeout=30.0, factory=_ClosingConnection)
         connection.row_factory = sqlite3.Row
         try:
+            connection.execute("PRAGMA busy_timeout = 30000")
             connection.execute("PRAGMA synchronous = NORMAL")
             connection.execute("PRAGMA temp_store = MEMORY")
             connection.execute("PRAGMA cache_size = -2000")
@@ -506,6 +578,19 @@ class WildcardRepository:
                 parent = _safe_resolve(Path(abs_p).parent)
                 current_rows_by_dir.setdefault(parent, []).append(abs_p)
 
+            def _mark_subtree_known(dir_abs: str) -> None:
+                norm_dir = os.path.normcase(dir_abs.rstrip("\\/"))
+                norm_prefix = norm_dir + os.sep
+                for old_path in current_rows:
+                    old_norm = os.path.normcase(old_path)
+                    if old_norm == norm_dir or old_norm.startswith(norm_prefix):
+                        known_paths.add(old_path)
+
+            skip_resolved_norm: list[str] = [
+                os.path.normcase(_safe_resolve(Path(s)).rstrip("\\/"))
+                for s in (skip_dirs or [])
+            ]
+
             walk_start = time.perf_counter()
             def _walk_error(error: OSError) -> None:
                 failed_dirs.append(Path(error.filename) if error.filename else library_root)
@@ -516,26 +601,22 @@ class WildcardRepository:
                     break
                 # 【WinError 6 対策】_safe_resolve でラップ
                 root_res = _safe_resolve(Path(root))
-                # M11 修正: 読みにくい for/else + デッドコード (root = root) を整理。
-                if skip_dirs:
-                    skip_resolved: list[str] = []
-                    for s in skip_dirs:
-                        # 【WinError 6 対策】_safe_resolve でラップ
-                        skip_resolved.append(_safe_resolve(Path(s)))
-                    if any(root_res.startswith(s_res) for s_res in skip_resolved):
-                        self._append_profile(f"scan_library: skipping_dir_by_list={root_res}")
-                        dirs[:] = []
-                        continue
+                root_norm = os.path.normcase(root_res.rstrip("\\/"))
+                if skip_resolved_norm and any(
+                    root_norm == s_norm or root_norm.startswith(s_norm + os.sep)
+                    for s_norm in skip_resolved_norm
+                ):
+                    self._append_profile(f"scan_library: skipping_dir_by_list={root_res}")
+                    dirs[:] = []
+                    _mark_subtree_known(root_res)
+                    continue
                 # Optionally skip directories that contain too many files
                 if max_files_per_dir is not None:
                     txt_count = sum(1 for f in files if f.lower().endswith('.txt'))
                     if txt_count > max_files_per_dir:
                         self._append_profile(f"scan_library: skipping_dir_by_size={root_res} files={txt_count}")
                         dirs[:] = []
-                        known_for_dir = current_rows_by_dir.get(root_res)
-                        if known_for_dir:
-                            for p in known_for_dir:
-                                known_paths.add(p)
+                        _mark_subtree_known(root_res)
                         continue
                 for fname in files:
                     if cancelled:
@@ -583,7 +664,11 @@ class WildcardRepository:
                         continue
 
                     file_start = time.perf_counter()
-                    entry = self._build_entry(settings, txt_path, thumb_path)
+                    try:
+                        entry = self._build_entry(settings, txt_path, thumb_path)
+                    except OSError as exc:
+                        log.warning("Library scan skipped unreadable file %s: %s", txt_path, exc)
+                        continue
                     self._upsert(con, entry, file_mtime, sidecar_mtime, thumb_mtime)
                     file_elapsed = time.perf_counter() - file_start
                     scanned += 1
@@ -599,18 +684,16 @@ class WildcardRepository:
             walk_elapsed = time.perf_counter() - walk_start
             self._append_profile(f"scan_library: walk_elapsed={walk_elapsed:.3f}s files_indexed={index}")
 
-            for failed_dir in failed_dirs:
-                failed_abs = _safe_resolve(failed_dir)
-                for old_path in current_rows:
-                    if old_path == failed_abs or old_path.startswith(failed_abs.rstrip("\\/") + os.sep):
-                        known_paths.add(old_path)
+            if cancelled:
+                raise OperationCancelledError()
 
-            stale_paths = set(current_rows) - known_paths if not cancelled else set()
+            for failed_dir in failed_dirs:
+                _mark_subtree_known(_safe_resolve(failed_dir))
+
+            stale_paths = set(current_rows) - known_paths
             if stale_paths:
                 con.executemany("DELETE FROM entries WHERE abs_path = ?", [(path,) for path in stale_paths])
 
-        if cancelled:
-            raise OperationCancelledError()
         total_elapsed = time.perf_counter() - profile_start
         self._append_profile(f"scan_library: finished scanned={scanned} updated={updated} deleted={len(set(current_rows) - known_paths)} total_elapsed={total_elapsed:.3f}s")
         return {"scanned": scanned, "updated": updated, "deleted": len(set(current_rows) - known_paths)}
@@ -729,9 +812,12 @@ class WildcardRepository:
 
         image_moves: list[tuple[Path, Path]] = []
         if src_thumb and Path(src_thumb).exists():
-            gallery_names = build_thumbnail_gallery_index(
-                thumbnail_folder_listing(thumbnail_root, entry.rel_path)
-            ).get(src_txt.stem, [])
+            gallery_names = lookup_thumbnail_gallery(
+                build_thumbnail_gallery_index(
+                    thumbnail_folder_listing(thumbnail_root, entry.rel_path)
+                ),
+                src_txt.stem,
+            )
             for name in (gallery_names or [Path(src_thumb).name]):
                 suffix = name[len(src_txt.stem):] if name.lower().startswith(src_txt.stem.lower()) else Path(name).suffix
                 image_moves.append((Path(src_thumb).parent / name, thumb_dest_dir / f"{target_stem}{suffix}"))
@@ -744,6 +830,17 @@ class WildcardRepository:
         for source, dest in image_moves:
             if source.exists() and dest.exists() and _safe_resolve_path(source) != _safe_resolve_path(dest):
                 conflicts.append(dest)
+        src_backup = thumbnail_backup_destination(thumbnail_root, entry.rel_path)
+        if src_backup.exists():
+            try:
+                rel_folder = thumb_dest_dir.relative_to(thumbnail_root).as_posix()
+                rel_folder = "" if rel_folder == "." else rel_folder
+            except ValueError:
+                rel_folder = ""
+            dest_rel_cand = f"{rel_folder}/{dest_txt.name}" if rel_folder else dest_txt.name
+            dest_backup = thumbnail_backup_destination(thumbnail_root, dest_rel_cand)
+            if dest_backup.exists() and _safe_resolve_path(dest_backup) != _safe_resolve_path(src_backup):
+                conflicts.append(dest_backup)
         return dest_txt, dest_sidecar, image_moves, conflicts
 
     def find_move_conflicts(
@@ -791,6 +888,10 @@ class WildcardRepository:
             settings, entry, dest_dir, thumb_dest_dir, target_stem
         )
 
+        # 同一フォルダ・同一パスへの移動は no-op として安全に返す
+        if conflict_policy != "rename" and _safe_resolve_path(dest_txt) == _safe_resolve_path(src_txt):
+            return entry
+
         if conflicts:
             if conflict_policy == "error":
                 first = conflicts[0]
@@ -816,9 +917,12 @@ class WildcardRepository:
                     suffix_index += 1
             elif conflict_policy == "overwrite":
                 dest_rel = f"{clean_folder}/{dest_txt.name}" if clean_folder else dest_txt.name
-                existing_gallery = build_thumbnail_gallery_index(
-                    thumbnail_folder_listing(thumbnail_root, dest_rel)
-                ).get(target_stem, [])
+                existing_gallery = lookup_thumbnail_gallery(
+                    build_thumbnail_gallery_index(
+                        thumbnail_folder_listing(thumbnail_root, dest_rel)
+                    ),
+                    target_stem,
+                )
                 trash_targets: list[Path] = [
                     dest_txt,
                     dest_sidecar,
@@ -845,6 +949,12 @@ class WildcardRepository:
             thumb_dest_dir.mkdir(parents=True, exist_ok=True)
             for source_image, destination_image in image_moves:
                 if source_image.exists():
+                    if (
+                        destination_image.exists()
+                        and _safe_resolve_path(source_image) != _safe_resolve_path(destination_image)
+                    ):
+                        if not move_to_trash(destination_image):
+                            raise OSError(f"既存サムネイルをゴミ箱へ移動できませんでした: {destination_image}")
                     shutil.move(str(source_image), str(destination_image))
 
         # C4: サムネイル退避も移動先へ追随させる（取り残すと同名カード再作成時に誤って復元される）
@@ -852,8 +962,11 @@ class WildcardRepository:
         if src_backup.exists():
             new_rel = f"{clean_folder}/{dest_txt.name}" if clean_folder else dest_txt.name
             dest_backup = thumbnail_backup_destination(thumbnail_root, new_rel)
+            if dest_backup.exists() and _safe_resolve_path(dest_backup) != _safe_resolve_path(src_backup):
+                if not move_to_trash(dest_backup):
+                    raise OSError(f"既存の退避サムネイルをゴミ箱へ移動できませんでした: {dest_backup}")
             dest_backup.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(src_backup, dest_backup)
+            safe_replace(src_backup, dest_backup)
 
         self.delete_entry(entry.abs_path)
         return self.refresh_entry(settings, dest_txt)
@@ -889,6 +1002,13 @@ class WildcardRepository:
         ):
             raise OSError(f"サムネイル退避フォルダをゴミ箱へ移動できませんでした: {target_backups}")
 
+        # DB からも配下エントリを即時削除し、再スキャン省略・キャンセル時の幽霊行残留を防ぐ
+        with self._connect() as con:
+            con.execute(
+                "DELETE FROM entries WHERE folder = ? OR folder LIKE ?",
+                (folder_rel_path, folder_rel_path + "/%"),
+            )
+
         return {"wildcards": wildcard_count, "thumbnails": thumbnail_count}
 
     @staticmethod
@@ -921,6 +1041,61 @@ class WildcardRepository:
         parent_key = parent_key.strip().replace("\\", "/").strip("/")
         return f"{parent_key}/{clean_name}" if parent_key else clean_name
 
+    @staticmethod
+    def _is_dir_empty(path: Path) -> bool:
+        try:
+            with os.scandir(path) as it:
+                return next(it, None) is None
+        except OSError:
+            return False
+
+    @classmethod
+    def _rename_dir_path(cls, src: Path, dst: Path, *, allow_case_only: bool = False) -> None:
+        """ディレクトリを安全に改名・移動する（Windows の大文字小文字のみ変更や空残骸に対応）。"""
+        case_only = allow_case_only and os.path.normcase(str(src)) == os.path.normcase(str(dst))
+        if case_only:
+            tmp = src.with_name(f".__rename_tmp_{uuid.uuid4().hex}")
+            src.rename(tmp)
+            try:
+                tmp.rename(dst)
+            except Exception:
+                try:
+                    tmp.rename(src)
+                except Exception:
+                    pass
+                raise
+            return
+        if dst.exists():
+            if dst.is_dir() and cls._is_dir_empty(dst):
+                if not move_to_trash(dst):
+                    raise OSError(f"移動先の空フォルダをゴミ箱へ移動できませんでした: {dst}")
+            else:
+                raise FileExistsError(f"移動先に同名のフォルダが既に存在します: {dst}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src.rename(dst)
+
+    def _move_auxiliary_folder_tree(
+        self,
+        root: Path,
+        old_rel_parts: list[str],
+        new_rel_parts: list[str],
+        *,
+        allow_case_only: bool = False,
+        label: str = "補助フォルダ",
+        dry_check_only: bool = False,
+    ) -> None:
+        old_dir = _safe_resolve_path(root / Path(*old_rel_parts))
+        new_dir = _safe_resolve_path(root / Path(*new_rel_parts))
+        if not old_dir.exists() or root not in old_dir.parents:
+            return
+        case_only = allow_case_only and os.path.normcase(str(old_dir)) == os.path.normcase(str(new_dir))
+        if new_dir.exists() and not case_only:
+            if not (new_dir.is_dir() and self._is_dir_empty(new_dir)):
+                raise FileExistsError(f"移動先に同名の{label}が存在します: {new_dir}")
+        if dry_check_only:
+            return
+        self._rename_dir_path(old_dir, new_dir, allow_case_only=allow_case_only)
+
     def rename_folder(self, settings: AppSettings, folder_key: str, new_name: str) -> str:
         folder_key = folder_key.strip().replace("\\", "/").strip("/")
         if not folder_key:
@@ -934,15 +1109,30 @@ class WildcardRepository:
         new_dir = self._resolve_library_subpath(settings, new_key)
         if not old_dir.exists():
             raise FileNotFoundError(f"フォルダが見つかりません: {folder_key}")
-        if new_dir.exists():
+        case_only = os.path.normcase(str(old_dir)) == os.path.normcase(str(new_dir))
+        if new_dir.exists() and not case_only:
             raise FileExistsError(f"同名のフォルダが既に存在します: {clean_name}")
-        old_dir.rename(new_dir)
         thumb_root = _safe_resolve_path(Path(settings.thumbnail_root))
-        old_thumb = _safe_resolve_path(thumb_root / Path(*folder_key.split("/")))
-        new_thumb = _safe_resolve_path(thumb_root / Path(*new_key.split("/")))
-        if old_thumb.exists() and thumb_root in old_thumb.parents and not new_thumb.exists():
-            new_thumb.parent.mkdir(parents=True, exist_ok=True)
-            old_thumb.rename(new_thumb)
+        old_parts = folder_key.split("/")
+        new_parts = new_key.split("/")
+        # 事前にサムネイル・退避側の衝突を検証してから本体を移動する
+        self._move_auxiliary_folder_tree(
+            thumb_root, old_parts, new_parts,
+            allow_case_only=True, label="サムネイルフォルダ", dry_check_only=True,
+        )
+        self._move_auxiliary_folder_tree(
+            thumb_root, [THUMB_BACKUP_SUBDIR, *old_parts], [THUMB_BACKUP_SUBDIR, *new_parts],
+            allow_case_only=True, label="サムネイル退避フォルダ", dry_check_only=True,
+        )
+        self._rename_dir_path(old_dir, new_dir, allow_case_only=True)
+        self._move_auxiliary_folder_tree(
+            thumb_root, old_parts, new_parts,
+            allow_case_only=True, label="サムネイルフォルダ",
+        )
+        self._move_auxiliary_folder_tree(
+            thumb_root, [THUMB_BACKUP_SUBDIR, *old_parts], [THUMB_BACKUP_SUBDIR, *new_parts],
+            allow_case_only=True, label="サムネイル退避フォルダ",
+        )
         with self._connect() as con:
             self._rewrite_folder_entries(con, settings, folder_key, new_key)
         return new_key
@@ -965,21 +1155,33 @@ class WildcardRepository:
         new_dir = _safe_resolve_path(dest_parent_dir / name)
         if new_dir.exists():
             raise FileExistsError(f"移動先に同名のフォルダが存在します: {name}")
+        thumb_root = _safe_resolve_path(Path(settings.thumbnail_root))
+        old_parts = src_key.split("/")
+        new_parts = new_key.split("/")
+        self._move_auxiliary_folder_tree(
+            thumb_root, old_parts, new_parts,
+            allow_case_only=False, label="サムネイルフォルダ", dry_check_only=True,
+        )
+        self._move_auxiliary_folder_tree(
+            thumb_root, [THUMB_BACKUP_SUBDIR, *old_parts], [THUMB_BACKUP_SUBDIR, *new_parts],
+            allow_case_only=False, label="サムネイル退避フォルダ", dry_check_only=True,
+        )
         dest_parent_dir.mkdir(parents=True, exist_ok=True)
         src_dir.rename(new_dir)
-        thumb_root = _safe_resolve_path(Path(settings.thumbnail_root))
-        src_thumb = _safe_resolve_path(thumb_root / Path(*src_key.split("/")))
-        if src_thumb.exists() and thumb_root in src_thumb.parents:
-            new_thumb = _safe_resolve_path(thumb_root / Path(*new_key.split("/")))
-            if not new_thumb.exists():
-                new_thumb.parent.mkdir(parents=True, exist_ok=True)
-                src_thumb.rename(new_thumb)
+        self._move_auxiliary_folder_tree(
+            thumb_root, old_parts, new_parts,
+            allow_case_only=False, label="サムネイルフォルダ",
+        )
+        self._move_auxiliary_folder_tree(
+            thumb_root, [THUMB_BACKUP_SUBDIR, *old_parts], [THUMB_BACKUP_SUBDIR, *new_parts],
+            allow_case_only=False, label="サムネイル退避フォルダ",
+        )
         with self._connect() as con:
             self._rewrite_folder_entries(con, settings, src_key, new_key)
         return new_key
 
     def _rewrite_folder_entries(self, con: sqlite3.Connection, settings: AppSettings, old_key: str, new_key: str) -> None:
-        """フォルダの rename/move 後に DB 内のパス列を書き換える。"""
+        """フォルダの rename/move 後に DB 内のパス列を書き換える（入れ子サブフォルダ階層を維持）。"""
         library_root = _safe_resolve_path(Path(settings.library_root))
         thumbnail_root = _safe_resolve_path(Path(settings.thumbnail_root))
 
@@ -988,9 +1190,7 @@ class WildcardRepository:
                 return str(root)
             return str(_safe_resolve_path(root / Path(*key.split("/"))))
 
-        old_abs = _abs(library_root, old_key)
         new_abs = _abs(library_root, new_key)
-        new_thumb_root_abs = _abs(thumbnail_root, new_key)
         old_rel_prefix = old_key + "/" if old_key else ""
 
         rows = con.execute("SELECT abs_path, rel_path, thumbnail_path, search_text FROM entries").fetchall()
@@ -1001,12 +1201,14 @@ class WildcardRepository:
             rest = rel_path[len(old_rel_prefix):] if old_rel_prefix else rel_path
             new_rel = f"{new_key}/{rest}" if new_key else rest
             new_abs_path = str(_safe_resolve_path(Path(new_abs) / Path(*rest.split("/"))))
-            posix_parent = Path(new_rel).parent.as_posix()
+            rel_parent = Path(new_rel).parent
+            posix_parent = rel_parent.as_posix()
             new_folder = "" if posix_parent == "." else posix_parent
             thumb = row["thumbnail_path"]
             new_thumb = None
             if thumb:
-                new_thumb = str(_safe_resolve_path(Path(new_thumb_root_abs) / Path(thumb).name))
+                thumb_dir = thumbnail_root if posix_parent == "." else (thumbnail_root / rel_parent)
+                new_thumb = str(_safe_resolve_path(thumb_dir / Path(thumb).name))
             new_search = str(row["search_text"] or "").replace(rel_path.lower(), new_rel.lower(), 1)
             con.execute(
                 "UPDATE entries SET abs_path=?, rel_path=?, folder=?, thumbnail_path=?, search_text=? WHERE abs_path=?",
@@ -1082,30 +1284,52 @@ class WildcardRepository:
         if thumb_src:
             thumb_dst = ensure_thumbnail_destination(thumbnail_root, rel_path.as_posix())
             thumb_dst.parent.mkdir(parents=True, exist_ok=True)
-            thumbs = 1 if self._transfer_file(thumb_src, thumb_dst, mode, conflict_policy) else 0
+            thumbs = 1 if self._transfer_thumbnail_file(thumb_src, thumb_dst, mode, conflict_policy) else 0
 
         return {"imported": imported, "thumbnails": thumbs, "skipped": skipped}
 
-    def _transfer_file(self, source: Path, destination: Path, mode: str, conflict_policy: str = "overwrite") -> bool:
-        """ファイルを copy/move する。
+    def _transfer_thumbnail_file(self, source: Path, destination: Path, mode: str, conflict_policy: str = "overwrite") -> bool:
+        """サムネイルを取り込む。保存先が .webp で取込元が別形式（PNG/JPG等）なら WEBP 変換して書き込む。"""
+        if source.suffix.lower() == destination.suffix.lower() or destination.suffix.lower() != ".webp":
+            return self._transfer_file(source, destination, mode, conflict_policy)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if _safe_resolve(source) == _safe_resolve(destination):
+            return False
+        if destination.exists() and not self._should_replace(source, destination, conflict_policy):
+            return False
+        fd, temp_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
+        os.close(fd)
+        temp_path = Path(temp_name)
+        try:
+            with Image.open(source) as img:
+                img.convert("RGB").save(temp_path, format="WEBP", quality=82, method=4)
+            if destination.exists():
+                if not move_to_trash(destination):
+                    raise OSError(f"既存サムネイルをゴミ箱へ移動できませんでした: {destination}")
+            safe_replace(temp_path, destination)
+        except Exception:
+            if temp_path.exists():
+                move_to_trash(temp_path)
+            raise
+        if mode == "move":
+            if not move_to_trash(source):
+                raise OSError(f"取り込み元サムネイルをゴミ箱へ移動できませんでした: {source}")
+        return True
 
-        H7 修正: 以前は ``unlink`` → ``shutil.move/copy2`` の順で、
-        move/copy が失敗するとデータロストになっていた。
-        Python 3.8+ の ``shutil.move(src, dst)`` は dst が存在していても
-        上書き可能なので unlink を省略し、copy2 も同様に直接上書きする。
-        """
+    def _transfer_file(self, source: Path, destination: Path, mode: str, conflict_policy: str = "overwrite") -> bool:
+        """ファイルを copy/move する。既存ファイルを置換する場合はゴミ箱へ退避してから配置する。"""
         destination.parent.mkdir(parents=True, exist_ok=True)
         # 【WinError 6 対策】_safe_resolve でラップ
         if _safe_resolve(source) == _safe_resolve(destination):
             return False
         if destination.exists() and not self._should_replace(source, destination, conflict_policy):
             return False
-        # destination.exists() の場合は shutil 側で上書きされる。
-        # 失敗時は例外が上がり、source は失われない。
+        if destination.exists():
+            if not move_to_trash(destination):
+                raise OSError(f"既存ファイルをゴミ箱へ移動できませんでした: {destination}")
         if mode == "move":
             shutil.move(str(source), str(destination))
         else:
-            # copy2 は dst が既存でも上書きする
             shutil.copy2(str(source), str(destination))
         return True
 
@@ -1123,9 +1347,9 @@ class WildcardRepository:
         return True
 
     def resolve_thumbnail_path(self, settings: AppSettings, txt_path: Path) -> Path | None:
-        library_root = Path(settings.library_root)
-        rel_path = txt_path.relative_to(library_root)
-        thumb_root = Path(settings.thumbnail_root)
+        library_root = _safe_resolve_path(Path(settings.library_root))
+        rel_path = _safe_resolve_path(txt_path).relative_to(library_root)
+        thumb_root = _safe_resolve_path(Path(settings.thumbnail_root))
         for candidate in self._thumbnail_candidates(thumb_root, rel_path):
             if candidate.exists():
                 return candidate
@@ -1139,23 +1363,26 @@ class WildcardRepository:
         return None
 
     def _source_thumbnail_roots(self, settings: AppSettings) -> list[Path]:
-        raw_root = Path(settings.source_thumbnail_root)
-        source_root = Path(settings.source_wildcard_root)
-        candidates: list[Path] = [raw_root]
+        raw_str = (settings.source_thumbnail_root or "").strip()
+        src_str = (settings.source_wildcard_root or "").strip()
+        candidates: list[Path] = []
+        if raw_str:
+            raw_root = Path(raw_str)
+            candidates.append(raw_root)
+            if "extensions\\extensions\\" in raw_str:
+                candidates.append(Path(raw_str.replace("extensions\\extensions\\", "extensions\\")))
 
-        raw_text = str(raw_root)
-        if "extensions\\extensions\\" in raw_text:
-            candidates.append(Path(raw_text.replace("extensions\\extensions\\", "extensions\\")))
-
-        if source_root.parts:
-            try:
-                candidates.append(source_root.parents[1] / "wildcard-gallery" / "cards")
-            except IndexError:
-                pass
-            try:
-                candidates.append(source_root.parents[1] / "extensions" / "wildcard-gallery" / "cards")
-            except IndexError:
-                pass
+        if src_str:
+            source_root = Path(src_str)
+            if source_root.parts:
+                try:
+                    candidates.append(source_root.parents[1] / "wildcard-gallery" / "cards")
+                except IndexError:
+                    pass
+                try:
+                    candidates.append(source_root.parents[1] / "extensions" / "wildcard-gallery" / "cards")
+                except IndexError:
+                    pass
 
         unique: list[Path] = []
         seen: set[str] = set()
@@ -1168,13 +1395,15 @@ class WildcardRepository:
         return unique
 
     def inspect_source_thumbnail_roots(self, settings: AppSettings) -> dict[str, object]:
+        raw_str = (settings.source_thumbnail_root or "").strip()
         candidates = self._source_thumbnail_roots(settings)
         existing = [path for path in candidates if path.exists()]
         return {
-            "configured_root": Path(settings.source_thumbnail_root),
+            "configured_root": Path(raw_str) if raw_str else Path(""),
+            "configured_empty": not bool(raw_str),
             "candidate_roots": candidates,
             "existing_roots": existing,
-            "configured_exists": Path(settings.source_thumbnail_root).exists(),
+            "configured_exists": bool(raw_str) and Path(raw_str).exists(),
         }
 
     def _thumbnail_candidates(self, thumbnail_root: Path, rel_path: Path) -> list[Path]:
@@ -1186,7 +1415,9 @@ class WildcardRepository:
 
     def _build_entry(self, settings: AppSettings, txt_path: Path, resolved_thumb: Path | None = None) -> WildcardEntry:
         content = self._read_text_file(txt_path)
-        rel_path = txt_path.relative_to(Path(settings.library_root)).as_posix()
+        library_root = _safe_resolve_path(Path(settings.library_root))
+        resolved_txt = _safe_resolve_path(txt_path)
+        rel_path = resolved_txt.relative_to(library_root).as_posix()
         folder = Path(rel_path).parent.as_posix()
         folder = "" if folder == "." else folder
         custom_tags, is_favorite = self._load_sidecar_metadata(sidecar_metadata_path(txt_path))
@@ -1276,9 +1507,11 @@ class WildcardRepository:
                 ),
             )
         except sqlite3.IntegrityError:
-            # rel_path 側で conflict = 別 abs_path の古い行が残っている。
-            # これを削除してから再挿入する。
-            con.execute("DELETE FROM entries WHERE rel_path = ?", (entry.rel_path,))
+            # rel_path 側または abs_path 側の古い行が別々に衝突している場合も両方解消して再挿入する。
+            con.execute(
+                "DELETE FROM entries WHERE rel_path = ? OR abs_path = ?",
+                (entry.rel_path, entry.abs_path),
+            )
             con.execute(
                 """
                 INSERT INTO entries (

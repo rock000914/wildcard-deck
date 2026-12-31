@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from PySide6.QtCore import Qt, QThread
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -50,6 +52,8 @@ class RandomGenerationDialog(QDialog):
         *,
         preset_prompt_text: str = "",
         lora_weight_names: set[str] | None = None,
+        before_generation=None,
+        after_generation=None,
     ):
         super().__init__(parent)
         self.settings = settings
@@ -57,16 +61,10 @@ class RandomGenerationDialog(QDialog):
         self.api = api
         self.preset_prompt_text = preset_prompt_text.strip()
         self.lora_weight_names = lora_weight_names
+        self._before_generation = before_generation
+        self._after_generation = after_generation
         self.setWindowTitle("ランダム生成")
-        self.setStyleSheet(f"""
-            QGroupBox {{
-                padding: 6px 0px 10px 0px;
-            }}
-            QGroupBox::title {{
-                left: {_CARD_MARGIN_X}px;
-                padding: 0 {theme.SPACE_SM}px;
-            }}
-        """)
+        # 外観は theme.app_style() に統一する。
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(_OUTER_MARGIN, _OUTER_MARGIN, _OUTER_MARGIN, _OUTER_MARGIN)
@@ -273,14 +271,20 @@ class RandomGenerationDialog(QDialog):
         layout.addWidget(self.status_label)
 
         button_row = QHBoxLayout()
-        self.generate_button = QPushButton("生成開始")
-        self.generate_button.clicked.connect(self.start_generation)
-        self.generate_button.setFixedHeight(theme.BUTTON_HEIGHT)
+        button_row.setSpacing(theme.GAP_PAIR + 2)
+        button_row.addStretch(1)
         self.close_button = QPushButton("閉じる")
         self.close_button.clicked.connect(self.reject)
         self.close_button.setFixedHeight(theme.BUTTON_HEIGHT)
-        button_row.addWidget(self.generate_button)
+        self.close_button.setMinimumWidth(104)
+        self.close_button.setStyleSheet(theme.button("secondary"))
+        self.generate_button = QPushButton("生成開始")
+        self.generate_button.clicked.connect(self.start_generation)
+        self.generate_button.setFixedHeight(theme.BUTTON_HEIGHT)
+        self.generate_button.setMinimumWidth(132)
+        self.generate_button.setStyleSheet(theme.button("primary"))
         button_row.addWidget(self.close_button)
+        button_row.addWidget(self.generate_button)
         layout.addLayout(button_row)
 
         self._apply_random_dialog_geometry(scroll, content, [source_box, fixed_box, param_box, advanced_box])
@@ -295,6 +299,8 @@ class RandomGenerationDialog(QDialog):
 
     def start_generation(self) -> None:
         if self._thread is not None and self._thread.isRunning():
+            return
+        if self._before_generation is not None and not self._before_generation():
             return
 
         request = RandomGenerationRequest(
@@ -375,6 +381,44 @@ class RandomGenerationDialog(QDialog):
             self._worker.deleteLater()
         self._thread = None
         self._worker = None
+        if self._after_generation is not None:
+            try:
+                self._after_generation()
+            except Exception:
+                pass
+
+    def _stop_running_worker(self, timeout_ms: int = 5000) -> bool:
+        if self._worker is not None:
+            self._worker.cancel()
+        if self._thread is not None and self._thread.isRunning():
+            self._thread.quit()
+            if not self._thread.wait(timeout_ms):
+                return False
+        self._cleanup_worker()
+        return True
+
+    def reject(self) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            if not self._stop_running_worker(timeout_ms=5000):
+                QMessageBox.warning(
+                    self,
+                    "生成中",
+                    "ランダム生成の終了待ちがタイムアウトしました。現在の生成が終わってから閉じてください。",
+                )
+                return
+        super().reject()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            if not self._stop_running_worker(timeout_ms=5000):
+                QMessageBox.warning(
+                    self,
+                    "生成中",
+                    "ランダム生成の終了待ちがタイムアウトしました。現在の生成が終わってから閉じてください。",
+                )
+                event.ignore()
+                return
+        super().closeEvent(event)
 
     def _refresh_random_checkpoint_list(self) -> None:
         current = self.random_checkpoint_name.currentText().strip()
@@ -423,8 +467,8 @@ class RandomGenerationDialog(QDialog):
     def _field_label(text: str) -> QLabel:
         label = QLabel(text)
         label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        label.setMinimumWidth(92)
-        label.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600;")
+        label.setMinimumWidth(132)
+        label.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-weight: 600;")
         return label
 
     def _stabilize_random_dialog_layout(self, content: QWidget, scroll: QScrollArea, boxes: list[QGroupBox]) -> None:

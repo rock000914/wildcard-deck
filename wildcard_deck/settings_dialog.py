@@ -62,49 +62,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("設定")
         self.resize(1120, 820)
         self.setMinimumSize(1040, 760)
-        # 基底は app_style()（app.py で適用済み）。ここでは app_style に無い
-        # タブの外観と、この画面だけの寸法指定だけ持つ。
-        self.setStyleSheet(
-            f"""
-            QGroupBox {{
-                border: 1px solid {theme.BORDER};
-                border-radius: {theme.RADIUS_PANEL}px;
-                margin-top: {theme.SPACE}px;
-                color: {theme.TEXT};
-                font-weight: 600;
-            }}
-            QGroupBox::title {{
-                subcontrol-origin: margin;
-                left: {theme.SPACE}px;
-                padding: 0 4px;
-            }}
-            QTabWidget::pane {{
-                border: 1px solid {theme.BORDER};
-                border-radius: {theme.RADIUS_PANEL}px;
-                top: -1px;
-                background: {theme.PANEL_MAIN};
-            }}
-            QTabBar::tab {{
-                background: {theme.PANEL_SIDE};
-                color: {theme.TEXT_MUTED};
-                border: 1px solid {theme.BORDER};
-                border-bottom: none;
-                border-top-left-radius: {theme.RADIUS_CONTROL}px;
-                border-top-right-radius: {theme.RADIUS_CONTROL}px;
-                padding: 7px 14px;
-                margin-right: 4px;
-            }}
-            QTabBar::tab:selected {{
-                background: {theme.PANEL_MAIN};
-                color: {theme.TEXT};
-                border-color: {theme.ACCENT};
-            }}
-            QTabBar::tab:hover:!selected {{
-                background: {theme.GHOST_HOVER};
-                color: {theme.TEXT};
-            }}
-            """
-        )
+        # 外観は theme.app_style()（QGroupBox / QTabWidget / QComboBox 等）に統一する。
 
         self.library_root = self._path_row(settings.library_root)
         self.thumbnail_root = self._path_row(settings.thumbnail_root)
@@ -165,46 +123,10 @@ class SettingsDialog(QDialog):
         self.thumbnail_size = QLineEdit(str(settings.thumbnail_size))
         self.random_output_root = self._path_row(settings.random_output_root)
         self.random_concept_root = self._path_row(settings.random_concept_root)
-        self.random_character_root = self._path_row(settings.random_character_root)
         self.random_concept_scope = NoWheelComboBox()
         self.random_concept_scope.addItem("直下のみ", False)
         self.random_concept_scope.addItem("サブフォルダ含む", True)
         self.random_concept_scope.setCurrentIndex(1 if settings.random_concept_include_subfolders else 0)
-        self.random_character_scope = NoWheelComboBox()
-        self.random_character_scope.addItem("直下のみ", False)
-        self.random_character_scope.addItem("サブフォルダ含む", True)
-        self.random_character_scope.setCurrentIndex(1 if settings.random_character_include_subfolders else 0)
-        self.random_prompt = QPlainTextEdit(settings.random_prompt)
-        self.random_prompt.setPlaceholderText("ランダム生成の固定プロンプト")
-        self.random_prompt.setMaximumHeight(100)
-        self.random_negative_prompt = QPlainTextEdit(settings.random_negative_prompt)
-        self.random_negative_prompt.setPlaceholderText("ネガティブプロンプト")
-        self.random_negative_prompt.setMaximumHeight(100)
-        self.random_width = QLineEdit(str(settings.random_width))
-        self.random_height = QLineEdit(str(settings.random_height))
-        self.random_steps = QLineEdit(str(settings.random_steps))
-        self.random_batch_count = QLineEdit(str(settings.random_batch_count))
-        self.random_batch_size = QLineEdit(str(settings.random_batch_size))
-        self.random_cfg_scale = QLineEdit(str(settings.random_cfg_scale))
-        self.random_sampler_name = QLineEdit(settings.random_sampler_name)
-        self.random_seed_mode = NoWheelComboBox()
-        self.random_seed_mode.addItem("ランダム", "random")
-        self.random_seed_mode.addItem("固定", "fixed")
-        self.random_seed_mode.setCurrentIndex(0 if settings.random_seed_mode != "fixed" else 1)
-        self.random_seed = QLineEdit(str(settings.random_seed))
-        self.random_checkpoint_name = NoWheelComboBox()
-        self.random_checkpoint_name.setEditable(True)
-        self.random_checkpoint_name.setInsertPolicy(QComboBox.NoInsert)
-        self.random_checkpoint_name.addItem(settings.random_checkpoint_name or "")
-        self.random_checkpoint_name.setCurrentText(settings.random_checkpoint_name)
-        self.random_refresh_checkpoints_button = QPushButton("候補更新")
-        self.random_refresh_checkpoints_button.clicked.connect(self._refresh_random_checkpoint_list)
-        self.random_refresh_checkpoints_button.setFixedHeight(UI_BUTTON_OUTER_HEIGHT)
-        self.random_checkpoint_status = QLabel("API から候補を取得できます")
-        self.random_checkpoint_status.setWordWrap(True)
-        self.random_checkpoint_status.setStyleSheet(f"color: {theme.WARNING};")
-        self.random_adetailer_enabled = QCheckBox("ADetailer を使う")
-        self.random_adetailer_enabled.setChecked(settings.random_adetailer_enabled)
 
         for widget in (
             self.api_base_url,
@@ -215,29 +137,16 @@ class SettingsDialog(QDialog):
             self.generation_cfg_scale,
             self.generation_sampler_name,
             self.thumbnail_size,
-            self.random_width,
-            self.random_height,
-            self.random_steps,
-            self.random_batch_count,
-            self.random_batch_size,
-            self.random_cfg_scale,
-            self.random_sampler_name,
-            self.random_seed,
         ):
             self._style_line_field(widget)
         for widget in (
             self.generation_prompt_prefix,
             self.generation_negative_prompt,
-            self.random_prompt,
-            self.random_negative_prompt,
         ):
             self._style_text_field(widget)
         for widget in (
             self.ui_language,
-            self.random_seed_mode,
-            self.random_checkpoint_name,
             self.random_concept_scope,
-            self.random_character_scope,
         ):
             self._style_combo_field(widget)
 
@@ -379,10 +288,15 @@ class SettingsDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         # 決定=Primary / キャンセル=Secondary の階層はダイアログでも揃える
         buttons.button(QDialogButtonBox.Ok).setStyleSheet(theme.button("primary"))
+        buttons.button(QDialogButtonBox.Ok).setMinimumWidth(96)
         buttons.button(QDialogButtonBox.Cancel).setStyleSheet(theme.button("secondary"))
+        buttons.button(QDialogButtonBox.Cancel).setMinimumWidth(96)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(12)
         layout.addWidget(buttons)
+        self._align_form_labels()
 
         self.source_thumbnail_root["line_edit"].textChanged.connect(self._refresh_source_thumbnail_status)
         self.source_wildcard_root["line_edit"].textChanged.connect(self._refresh_source_thumbnail_status)
@@ -390,6 +304,10 @@ class SettingsDialog(QDialog):
 
         _setup_japanese_context_menu(self.api_base_url)
         _setup_japanese_context_menu(self.api_timeout_sec)
+        _setup_japanese_context_menu(self.generation_start_command)
+        _setup_japanese_context_menu(self.generation_start_working_dir)
+        _setup_japanese_context_menu(self.generation_start_arguments)
+        _setup_japanese_context_menu(self.generation_start_timeout_sec)
         _setup_japanese_context_menu(self.generation_prompt_prefix)
         _setup_japanese_context_menu(self.generation_negative_prompt)
         _setup_japanese_context_menu(self.generation_width)
@@ -398,20 +316,18 @@ class SettingsDialog(QDialog):
         _setup_japanese_context_menu(self.generation_cfg_scale)
         _setup_japanese_context_menu(self.generation_sampler_name)
         _setup_japanese_context_menu(self.thumbnail_size)
-        _setup_japanese_context_menu(self.random_width)
-        _setup_japanese_context_menu(self.random_height)
-        _setup_japanese_context_menu(self.random_steps)
-        _setup_japanese_context_menu(self.random_batch_count)
-        _setup_japanese_context_menu(self.random_batch_size)
-        _setup_japanese_context_menu(self.random_cfg_scale)
-        _setup_japanese_context_menu(self.random_sampler_name)
-        _setup_japanese_context_menu(self.random_seed)
-        _setup_japanese_context_menu(self.random_prompt)
-        _setup_japanese_context_menu(self.random_negative_prompt)
 
     def set_current_tab(self, index: int) -> None:
         if 0 <= index < self.tabs.count():
             self.tabs.setCurrentIndex(index)
+
+    def _align_form_labels(self, width: int = 190) -> None:
+        """全タブの QFormLayout ラベル幅を揃え、入力欄の左端を一直線にする。"""
+        for form in self.findChildren(QFormLayout):
+            for row in range(form.rowCount()):
+                item = form.itemAt(row, QFormLayout.LabelRole)
+                if item is not None and item.widget() is not None:
+                    item.widget().setMinimumWidth(width)
 
     def _section_form(self, title: str) -> tuple[QGroupBox, QFormLayout]:
         box = QGroupBox(title)
@@ -420,7 +336,7 @@ class SettingsDialog(QDialog):
         form.setFormAlignment(Qt.AlignTop)
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         form.setRowWrapPolicy(QFormLayout.DontWrapRows)
-        form.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y, UI_CARD_PADDING_X, UI_CARD_PADDING_Y)
+        form.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y + 4, UI_CARD_PADDING_X, UI_CARD_PADDING_Y)
         form.setHorizontalSpacing(UI_SECTION_SPACING)
         form.setVerticalSpacing(10)
         return box, form
@@ -512,33 +428,6 @@ class SettingsDialog(QDialog):
         """検証・接続確認用の候補設定（B3: build_settings と同じ構築を使う）。"""
         return self._settings_from_widgets(self._base_settings)
 
-    def _refresh_random_checkpoint_list(self) -> None:
-        current = self.random_checkpoint_name.currentText().strip()
-        try:
-            checkpoints = self.api.list_checkpoints(self._candidate_settings())
-        except Exception as exc:
-            self.random_checkpoint_status.setStyleSheet(f"color: {theme.DANGER_TEXT};")
-            self.random_checkpoint_status.setText(f"候補一覧を取得できません: {exc}")
-            return
-
-        self.random_checkpoint_name.blockSignals(True)
-        try:
-            self.random_checkpoint_name.clear()
-            self.random_checkpoint_name.addItem("")
-            for checkpoint in checkpoints:
-                self.random_checkpoint_name.addItem(checkpoint)
-            if current and current not in checkpoints:
-                self.random_checkpoint_name.addItem(current)
-            self.random_checkpoint_name.setCurrentText(current)
-            if checkpoints:
-                self.random_checkpoint_status.setStyleSheet(f"color: {theme.OK};")
-                self.random_checkpoint_status.setText(f"{len(checkpoints)} 件の checkpoint 候補を取得しました")
-            else:
-                self.random_checkpoint_status.setStyleSheet(f"color: {theme.WARNING};")
-                self.random_checkpoint_status.setText("checkpoint 候補が見つかりませんでした")
-        finally:
-            self.random_checkpoint_name.blockSignals(False)
-
     def _refresh_source_thumbnail_status(self) -> None:
         try:
             inspection = self.repo.inspect_source_thumbnail_roots(self._candidate_settings())
@@ -550,6 +439,11 @@ class SettingsDialog(QDialog):
         configured = inspection["configured_root"]
         existing = inspection["existing_roots"]
         configured_exists = inspection["configured_exists"]
+        configured_empty = bool(inspection.get("configured_empty", False))
+        if configured_empty:
+            self.source_thumbnail_status.setStyleSheet(f"color: {theme.TEXT_MUTED};")
+            self.source_thumbnail_status.setText("未設定（外部取り込みを使うときに設定してください）")
+            return
         if configured_exists:
             self.source_thumbnail_status.setStyleSheet(f"color: {theme.OK};")
             self.source_thumbnail_status.setText(f"OK: 設定パスが存在します\n{configured}")
@@ -570,6 +464,12 @@ class SettingsDialog(QDialog):
 
     def _settings_from_widgets(self, base_settings: AppSettings) -> AppSettings:
         """B3: ウィジェット編集項目だけを replace で上書きし、未編集項目は base のまま保持する。"""
+        api_timeout = max(1, parse_int(self.api_timeout_sec.text(), base_settings.api_timeout_sec))
+        thumb_size = min(420, max(80, parse_int(self.thumbnail_size.text(), base_settings.thumbnail_size)))
+        gen_width = max(64, parse_int(self.generation_width.text(), base_settings.generation_width))
+        gen_height = max(64, parse_int(self.generation_height.text(), base_settings.generation_height))
+        gen_steps = max(1, parse_int(self.generation_steps.text(), base_settings.generation_steps))
+        gen_cfg = max(0.0, parse_float(self.generation_cfg_scale.text(), base_settings.generation_cfg_scale))
         return replace(
             base_settings,
             library_root=self.library_root["line_edit"].text().strip(),
@@ -579,7 +479,7 @@ class SettingsDialog(QDialog):
             lora_root=self.lora_root["line_edit"].text().strip(),
             ui_language=str(self.ui_language.currentData() or base_settings.ui_language),
             api_base_url=self.api_base_url.text().strip(),
-            api_timeout_sec=parse_int(self.api_timeout_sec.text(), base_settings.api_timeout_sec),
+            api_timeout_sec=api_timeout,
             generation_start_command=self.generation_start_command.text().strip(),
             generation_start_working_dir=self.generation_start_working_dir.text().strip(),
             generation_start_arguments=self.generation_start_arguments.text().strip(),
@@ -587,33 +487,18 @@ class SettingsDialog(QDialog):
             generation_stop_after_generation=self.generation_stop_after_generation.isChecked(),
             generation_prompt_prefix=self.generation_prompt_prefix.toPlainText().strip(),
             generation_negative_prompt=self.generation_negative_prompt.toPlainText(),
-            generation_width=parse_int(self.generation_width.text(), base_settings.generation_width),
-            generation_height=parse_int(self.generation_height.text(), base_settings.generation_height),
-            generation_steps=parse_int(self.generation_steps.text(), base_settings.generation_steps),
-            generation_cfg_scale=parse_float(self.generation_cfg_scale.text(), base_settings.generation_cfg_scale),
+            generation_width=gen_width,
+            generation_height=gen_height,
+            generation_steps=gen_steps,
+            generation_cfg_scale=gen_cfg,
             generation_sampler_name=self.generation_sampler_name.text().strip(),
             generation_adetailer_enabled=self.generation_adetailer_enabled.isChecked(),
             thumbnail_random_wildcard=self.thumbnail_random_wc_enabled.isChecked(),
             thumbnail_random_wildcard_root=self.thumbnail_random_wc_root["line_edit"].text().strip() or base_settings.thumbnail_random_wildcard_root,
-            thumbnail_size=parse_int(self.thumbnail_size.text(), base_settings.thumbnail_size),
+            thumbnail_size=thumb_size,
             random_output_root=self.random_output_root["line_edit"].text().strip() or base_settings.random_output_root,
             random_concept_root=self.random_concept_root["line_edit"].text().strip() or base_settings.random_concept_root,
             random_concept_include_subfolders=bool(self.random_concept_scope.currentData()),
-            random_character_root=self.random_character_root["line_edit"].text().strip() or base_settings.random_character_root,
-            random_character_include_subfolders=bool(self.random_character_scope.currentData()),
-            random_prompt=self.random_prompt.toPlainText().strip(),
-            random_negative_prompt=self.random_negative_prompt.toPlainText(),
-            random_width=parse_int(self.random_width.text(), base_settings.random_width),
-            random_height=parse_int(self.random_height.text(), base_settings.random_height),
-            random_steps=parse_int(self.random_steps.text(), base_settings.random_steps),
-            random_batch_count=parse_int(self.random_batch_count.text(), base_settings.random_batch_count),
-            random_batch_size=parse_int(self.random_batch_size.text(), base_settings.random_batch_size),
-            random_cfg_scale=parse_float(self.random_cfg_scale.text(), base_settings.random_cfg_scale),
-            random_sampler_name=self.random_sampler_name.text().strip() or base_settings.random_sampler_name,
-            random_seed_mode=str(self.random_seed_mode.currentData() or base_settings.random_seed_mode),
-            random_seed=parse_int(self.random_seed.text(), base_settings.random_seed),
-            random_checkpoint_name=self.random_checkpoint_name.currentText().strip(),
-            random_adetailer_enabled=self.random_adetailer_enabled.isChecked(),
         )
 
     def build_settings(self, base_settings: AppSettings) -> AppSettings:
@@ -626,23 +511,24 @@ class SettingsDialog(QDialog):
             self._show_error("設定エラー", str(exc))
             return
 
-        if not inspection["configured_exists"] and not inspection["existing_roots"]:
-            result = self._ask_ok_cancel(
-                "サムネイル設定の確認",
-                "サムネイルの設定先が見つかりません。\n"
-                "このまま続けると、サムネイル生成は 0 件になります。\n\n"
-                f"設定先:\n{inspection['configured_root']}",
-            )
-            if result != QMessageBox.Ok:
-                return
-        elif not inspection["configured_exists"] and inspection["existing_roots"]:
-            result = self._ask_ok_cancel(
-                "サムネイル設定の確認",
-                "設定されたサムネイル取込元パスが見つかりません。\n"
-                "代わりの候補が存在しますが、設定パスを先に修正することを推奨します。\n\n"
-                f"設定先:\n{inspection['configured_root']}\n\n"
-                f"候補:\n{inspection['existing_roots'][0]}",
-            )
-            if result != QMessageBox.Ok:
-                return
+        if not inspection.get("configured_empty", False):
+            if not inspection["configured_exists"] and not inspection["existing_roots"]:
+                result = self._ask_ok_cancel(
+                    "サムネイル設定の確認",
+                    "取込元サムネイルのパスが見つかりません。\n"
+                    "このまま続けると、外部取り込み時のサムネイル取り込みは 0 件になります。\n\n"
+                    f"設定先:\n{inspection['configured_root']}",
+                )
+                if result != QMessageBox.Ok:
+                    return
+            elif not inspection["configured_exists"] and inspection["existing_roots"]:
+                result = self._ask_ok_cancel(
+                    "サムネイル設定の確認",
+                    "設定されたサムネイル取込元パスが見つかりません。\n"
+                    "代わりの候補が存在しますが、設定パスを先に修正することを推奨します。\n\n"
+                    f"設定先:\n{inspection['configured_root']}\n\n"
+                    f"候補:\n{inspection['existing_roots'][0]}",
+                )
+                if result != QMessageBox.Ok:
+                    return
         super().accept()

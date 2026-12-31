@@ -4,7 +4,14 @@ import json
 import os
 from pathlib import Path
 
-from .repository import THUMBNAIL_EXTENSIONS, build_thumbnail_gallery_index, sidecar_metadata_path
+from .repository import (
+    THUMB_BACKUP_SUBDIR,
+    THUMBNAIL_EXTENSIONS,
+    build_thumbnail_gallery_index,
+    sidecar_metadata_path,
+)
+
+_IGNORED_THUMB_DIRS = {"_preview_thumbs", THUMB_BACKUP_SUBDIR.casefold()}
 
 
 def _key(value: str | Path) -> str:
@@ -31,7 +38,8 @@ def collect_integrity_report(library_root: Path, thumbnail_root: Path, entries, 
     if thumbnail_root.exists():
         for path in thumbnail_root.rglob("*"):
             if path.is_file() and path.suffix.casefold() in THUMBNAIL_EXTENSIONS:
-                if "_preview_thumbs" in path.parts or "_preview_thumbs" in path.relative_to(thumbnail_root).parts:
+                rel_parts_lower = {part.casefold() for part in path.relative_to(thumbnail_root).parts}
+                if rel_parts_lower & _IGNORED_THUMB_DIRS:
                     continue
                 images_by_folder.setdefault(path.parent, []).append(path)
     orphan_thumbnails: list[str] = []
@@ -72,13 +80,40 @@ def startup_integrity_warnings(app_dir: Path, library_root: Path, entries, favor
     broken_configs = list(Path(app_dir).glob("config.json.broken*"))
     if broken_configs:
         warnings.append(f"config.jsonの破損退避ファイルが{len(broken_configs)}件あります")
-    disk_card_count = 0
-    for _root, _dirs, files in os.walk(library_root):
-        disk_card_count += sum(1 for name in files if name.casefold().endswith(".txt"))
-    if len(entries) != disk_card_count:
+    ui_state_path = Path(app_dir) / "ui_state.json"
+    if ui_state_path.exists():
+        try:
+            with ui_state_path.open("r", encoding="utf-8") as handle:
+                if not isinstance(json.load(handle), dict):
+                    warnings.append("ui_state.json の形式を確認してください")
+        except (OSError, ValueError, json.JSONDecodeError):
+            warnings.append("ui_state.json を読み取れません")
+    broken_ui_states = list(Path(app_dir).glob("ui_state.json.broken*"))
+    if broken_ui_states:
+        warnings.append(f"ui_state.jsonの破損退避ファイルが{len(broken_ui_states)}件あります")
+    fav_path = Path(app_dir) / "favorites.json"
+    if fav_path.exists():
+        try:
+            with fav_path.open("r", encoding="utf-8") as handle:
+                if not isinstance(json.load(handle), list):
+                    warnings.append("favorites.json の形式を確認してください")
+        except (OSError, ValueError, json.JSONDecodeError):
+            warnings.append("favorites.json を読み取れません")
+    disk_rel_keys: set[str] = set()
+    if Path(library_root).exists():
+        for root, _dirs, files in os.walk(library_root):
+            root_path = Path(root)
+            for name in files:
+                if name.casefold().endswith(".txt"):
+                    disk_rel_keys.add(_key((root_path / name).relative_to(library_root)))
+    db_rel_keys = {_key(entry.rel_path) for entry in entries}
+    if len(entries) != len(disk_rel_keys):
         warnings.append(
-            f"カード件数がDB {len(entries)}件／ファイル {disk_card_count}件で異なります"
+            f"カード件数がDB {len(entries)}件／ファイル {len(disk_rel_keys)}件で異なります"
         )
+    elif db_rel_keys != disk_rel_keys:
+        diff = len(db_rel_keys ^ disk_rel_keys)
+        warnings.append(f"DBとファイルのカード一覧に差分があります（{diff}件）")
     missing_favorites = sum(1 for path in favorite_paths if not Path(path).is_file())
     if missing_favorites:
         warnings.append(f"存在しないお気に入りが{missing_favorites}件あります")

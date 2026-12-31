@@ -142,9 +142,18 @@ class GenerationServiceTests(unittest.TestCase):
         controller = GenerationServiceController(self.api, self.spawn)
         ok, error = controller.ensure_available(loaded, Event())
         self.assertTrue(ok, error)
-        expected_options = {"cwd": str(cwd), "shell": False}
+        expected_options = {
+            "cwd": str(cwd),
+            "shell": False,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
         if os.name == "nt":
-            expected_options["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            expected_options["creationflags"] = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
         self.spawn.assert_called_once_with(
             build_launch_command("python", "--listen --port 7860"), **expected_options
         )

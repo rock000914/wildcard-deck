@@ -127,6 +127,7 @@ wildcard_manager/main_window_backup.py*.py
 *をコピー.py
 
 wildcard_deck.db
+lora_header_cache.json
 wildcard_deck/main_window_recovered_from_pyc.py
 wildcard_deck/main_window_restored.py
 wildcard_deck/main_window_restored_310.py

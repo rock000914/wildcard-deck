@@ -14,6 +14,12 @@ def setup_logging(app_dir: Path) -> None:
     root_logger = logging.getLogger("wildcard_deck")
     root_logger.setLevel(logging.DEBUG)
 
+    target_norm = str(log_file.resolve()).casefold()
+    for existing in root_logger.handlers:
+        base = getattr(existing, "baseFilename", None)
+        if base and str(Path(base).resolve()).casefold() == target_norm:
+            return
+
     handler = logging.handlers.RotatingFileHandler(
         log_file, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"
     )

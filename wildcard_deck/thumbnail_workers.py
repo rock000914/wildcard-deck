@@ -37,6 +37,7 @@ def decode_cover_image(path: str, box_w: int, box_h: int) -> QImage:
     尺寸が読めないファイルは従来どおり box 指定で縮む。
     """
     reader = QImageReader(path)
+    reader.setDecideFormatFromContent(True)
     reader.setAutoTransform(True)
     size = reader.size()
     if size.isValid() and size.width() > 0 and size.height() > 0:

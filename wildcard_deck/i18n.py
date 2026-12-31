@@ -200,6 +200,8 @@ def _apply_action(action) -> None:
 
 def apply_widget(widget: QWidget) -> None:
     """Translate a single widget (not its children)."""
+    if widget is None or widget.property("i18n_skip"):
+        return
     if isinstance(widget, QWidget):
         _apply_string(widget, "i18n_window_title", widget.windowTitle, widget.setWindowTitle)
         _apply_string(widget, "i18n_tooltip", widget.toolTip, widget.setToolTip)
@@ -236,7 +238,7 @@ def apply_widget(widget: QWidget) -> None:
             lambda i, text: widget.setItemText(i, text),
         )
 
-    if isinstance(widget, QListWidget):
+    if isinstance(widget, QListWidget) and not widget.property("i18n_skip_items"):
         _apply_sequence(
             widget,
             "i18n_list_items",

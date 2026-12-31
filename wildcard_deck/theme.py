@@ -6,17 +6,29 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
+_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+
+def _asset_url(filename: str) -> str:
+    """QSS の url(...) に安全に渡せる POSIX パスを返す。"""
+    return (_ASSETS_DIR / filename).as_posix()
+
+
 # ---------------------------------------------------------------- パレット
-APP_BG = "#111722"          # アプリ背景        (旧 #0f1216 / #101419)
-PANEL_SIDE = "#171f2b"      # サイドパネル      (旧 #131820)
-PANEL_MAIN = "#1b2533"      # メインパネル      (旧 #161b22)
-CARD_BG = "#202c3b"         # カード背景        (旧 #171b21 / #1a1d22)
-HOVER_BG = "#29384a"        # ホバー背景        (旧 #1f2731 / #2a2d32)
-BORDER = "#303d4e"          # 境界線            (旧 #2a3440 / #202833 / #2d3640)
-TEXT = "#e5eaf2"            # メイン文字        (旧 #edf2f7 / #eef2f7)
-TEXT_MUTED = "#929fb1"      # 補助文字          (旧 #aeb8c2 / #708090)
+APP_BG = "#0f1520"          # アプリ背景        (旧 #0f1216 / #101419)
+PANEL_SIDE = "#151d29"      # サイドパネル      (旧 #131820)
+PANEL_MAIN = "#192331"      # メインパネル      (旧 #161b22)
+CARD_BG = "#1d2838"         # カード背景        (旧 #171b21 / #1a1d22)
+HOVER_BG = "#263549"        # ホバー背景        (旧 #1f2731 / #2a2d32)
+BORDER = "#273445"          # 境界線（控えめ）  (旧 #2a3440 / #303d4e)
+BORDER_STRONG = "#38495f"   # 強調境界線（ホバー/フォーカス補助）
+TEXT = "#e6ebf3"            # メイン文字        (旧 #edf2f7 / #eef2f7)
+TEXT_MUTED = "#92a0b3"      # 補助文字          (旧 #aeb8c2 / #708090)
+TEXT_SUBTLE = "#6d7c90"     # さらに控えめな文字（パス・件数補助など）
 ACCENT = "#4388e8"          # アクセントブルー  (旧 #2e5fb8 / #3a71c6 / #2b6cb0)
-SELECTED = "#254c7c"        # 選択背景          (旧 #2f5274 / #1e4a9a)
+SELECTED = "#234775"        # 選択背景          (旧 #2f5274 / #1e4a9a)
 
 # 意味を持つ色はパレット外で維持（情報として色を使うのはここだけ）
 DANGER = "#b84040"
@@ -256,9 +268,53 @@ def heading(extra: str = "") -> str:
     return f"""
         QLabel {{
             color: {TEXT_MUTED};
-            font-size: {HEADING_SIZE}px;
+            font-size: {SMALL_SIZE + 1}px;
             font-weight: 600;
+            background: transparent;
             {extra}
+        }}
+    """
+
+
+def title_label(extra: str = "") -> str:
+    """詳細パネルのカード名など、画面のアンカーになる太字見出し。"""
+    return f"""
+        QLabel {{
+            color: {TEXT};
+            font-size: {HEADING_SIZE + 1}px;
+            font-weight: 700;
+            background: transparent;
+            {extra}
+        }}
+    """
+
+
+def subtle_button(content_height: int = 24) -> str:
+    """サイドバー見出し横の「全解除」など、主張を抑えた小型テキストボタン。"""
+    return f"""
+        QPushButton {{
+            background: transparent;
+            border: 1px solid transparent;
+            border-radius: {RADIUS_CHIP}px;
+            color: {TEXT_MUTED};
+            font-size: {SMALL_SIZE + 1}px;
+            padding: 0px {SPACE}px;
+            min-height: {content_height}px;
+            max-height: {content_height}px;
+            height: {content_height}px;
+        }}
+        QPushButton:hover {{
+            background: {GHOST_HOVER};
+            border-color: {BORDER};
+            color: {TEXT};
+        }}
+        QPushButton:pressed {{
+            background: {GHOST_PRESSED};
+        }}
+        QPushButton:disabled {{
+            color: {TEXT_SUBTLE};
+            background: transparent;
+            border-color: transparent;
         }}
     """
 
@@ -296,17 +352,18 @@ def scrollbar() -> str:
 
 
 def checkbox() -> str:
+    check_url = _asset_url("check.png")
     return f"""
         QCheckBox {{
             color: {TEXT};
             font-size: {FONT_SIZE}px;
-            spacing: {SPACE_SM + 2}px;
+            spacing: {SPACE_SM + 3}px;
             background: transparent;
         }}
         QCheckBox::indicator {{
             width: {CHECKBOX_SIZE}px;
             height: {CHECKBOX_SIZE}px;
-            border: 1px solid {BORDER};
+            border: 1px solid {BORDER_STRONG};
             border-radius: 4px;
             background: {PANEL_MAIN};
         }}
@@ -314,7 +371,11 @@ def checkbox() -> str:
         QCheckBox::indicator:checked {{
             background: {ACCENT};
             border: 1px solid {ACCENT};
-            image: none;
+            image: url("{check_url}");
+        }}
+        QCheckBox::indicator:disabled {{
+            background: {PANEL_SIDE};
+            border-color: {BORDER};
         }}
     """
 
@@ -369,14 +430,15 @@ def slider() -> str:
 
 def item_indicator() -> str:
     """QListWidget/QTreeWidget の item チェック印。
-    ネイティブ印はダーク面の上で白く潰えて見えるため、面（fill）で状態を出す。"""
+    高解像度 PNG チェックマークを描画して ON/OFF を明確にする。"""
+    check_url = _asset_url("check.png")
     return f"""
         QListView::indicator, QTreeView::indicator,
         QListWidget::indicator, QTreeWidget::indicator {{
             width: {CHECKBOX_SIZE}px;
             height: {CHECKBOX_SIZE}px;
-            border: 1px solid {BORDER};
-            border-radius: {RADIUS_CHIP}px;
+            border: 1px solid {BORDER_STRONG};
+            border-radius: 4px;
             background: {PANEL_MAIN};
         }}
         QListView::indicator:hover, QTreeView::indicator:hover,
@@ -387,11 +449,31 @@ def item_indicator() -> str:
         QListWidget::indicator:checked, QTreeWidget::indicator:checked {{
             background: {ACCENT};
             border: 1px solid {ACCENT};
-            image: none;
+            image: url("{check_url}");
         }}
         QListView::indicator:unchecked, QTreeView::indicator:unchecked,
         QListWidget::indicator:unchecked, QTreeWidget::indicator:unchecked {{
             image: none;
+        }}
+    """
+
+
+def tree_branch_style() -> str:
+    """QTreeView/QTreeWidget の展開・折りたたみインジケーター（▶ / ▼）。
+
+    QSS で QTreeView::branch の背景を指定すると Qt のネイティブ矢印が消えるため、
+    has-children ノードに対して明示的に高解像度 PNG を指定する。
+    """
+    closed_url = _asset_url("branch_closed.png")
+    open_url = _asset_url("branch_open.png")
+    return f"""
+        QTreeView::branch:has-children:!has-siblings:closed,
+        QTreeView::branch:closed:has-children:has-siblings {{
+            image: url("{closed_url}");
+        }}
+        QTreeView::branch:open:has-children:!has-siblings,
+        QTreeView::branch:open:has-children:has-siblings {{
+            image: url("{open_url}");
         }}
     """
 
@@ -444,9 +526,10 @@ def app_style() -> str:
             font-size: {SMALL_SIZE + 1}px;
         }}
         QStatusBar::item {{ border: none; }}
-        QSplitter::handle {{ background: {BORDER}; }}
-        QSplitter::handle:horizontal {{ width: 1px; }}
-        QSplitter::handle:vertical {{ height: 1px; }}
+        QSplitter::handle {{ background: transparent; }}
+        QSplitter::handle:horizontal {{ width: 8px; }}
+        QSplitter::handle:vertical {{ height: 6px; }}
+        QSplitter::handle:hover {{ background: {BORDER}; border-radius: 2px; }}
         QListView, QTreeView, QListWidget, QTreeWidget {{
             background: {PANEL_MAIN};
             border: 1px solid {BORDER};
@@ -467,6 +550,7 @@ def app_style() -> str:
         QListView::item:hover:!selected, QTreeView::item:hover:!selected {{
             background: {HOVER_BG};
         }}
+        {tree_branch_style()}
         QHeaderView::section {{
             background: {PANEL_SIDE};
             color: {TEXT_MUTED};
@@ -478,26 +562,70 @@ def app_style() -> str:
             background: {PANEL_SIDE};
             border: 1px solid {BORDER};
             border-radius: {RADIUS_PANEL}px;
-            margin-top: {SPACE}px;
-            padding-top: {SPACE}px;
+            margin-top: 14px;
+            padding: 14px 12px 10px 12px;
         }}
         QGroupBox::title {{
             subcontrol-origin: margin;
-            left: {SPACE}px;
+            subcontrol-position: top left;
+            left: 12px;
+            top: 2px;
+            padding: 0px 6px;
+            background: {APP_BG};
             color: {TEXT_MUTED};
-            font-size: {HEADING_SIZE}px;
+            font-size: {SMALL_SIZE + 1}px;
+            font-weight: 600;
+        }}
+        QTabWidget::pane {{
+            border: 1px solid {BORDER};
+            border-radius: {RADIUS_PANEL}px;
+            background: {APP_BG};
+            top: -1px;
+            padding: {SPACE}px;
+        }}
+        QTabBar::tab {{
+            background: {PANEL_SIDE};
+            color: {TEXT_MUTED};
+            border: 1px solid {BORDER};
+            border-bottom: none;
+            border-top-left-radius: {RADIUS_CONTROL}px;
+            border-top-right-radius: {RADIUS_CONTROL}px;
+            padding: 7px 14px;
+            margin-right: 4px;
+            font-size: {FONT_SIZE}px;
+        }}
+        QTabBar::tab:hover {{
+            color: {TEXT};
+            background: {HOVER_BG};
+        }}
+        QTabBar::tab:selected {{
+            background: {APP_BG};
+            color: {TEXT};
+            border-color: {BORDER_STRONG};
             font-weight: 600;
         }}
         QComboBox {{
             background: {PANEL_MAIN};
             border: 1px solid {BORDER};
             border-radius: {RADIUS_CONTROL}px;
-            padding: 0px {SPACE}px;
+            padding: 0px 26px 0px {SPACE}px;
             min-height: {INPUT_HEIGHT - 2}px;
             color: {TEXT};
         }}
-        QComboBox:hover {{ border: 1px solid {SURFACE_RAISED}; }}
-        QComboBox::drop-down {{ border: none; width: 22px; }}
+        QComboBox:hover {{ border: 1px solid {BORDER_STRONG}; }}
+        QComboBox:focus {{ border: 1px solid {ACCENT}; }}
+        QComboBox::drop-down {{
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 24px;
+            border: none;
+            background: transparent;
+        }}
+        QComboBox::down-arrow {{
+            image: url("{_asset_url('chevron_down.png')}");
+            width: 12px;
+            height: 12px;
+        }}
         QComboBox QAbstractItemView {{
             background: {PANEL_MAIN};
             border: 1px solid {BORDER};

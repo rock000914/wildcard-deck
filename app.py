@@ -1,18 +1,22 @@
 from pathlib import Path
 import sys
-from ctypes import windll
+import traceback
 
-# If launched via python.exe, detach and hide the inherited console as early as possible.
-try:
-    hwnd = windll.kernel32.GetConsoleWindow()
-    if hwnd:
-        windll.user32.ShowWindow(hwnd, 0)
-        windll.kernel32.FreeConsole()
-except Exception:
-    pass
+windll = None
+if sys.platform == "win32":
+    from ctypes import windll  # type: ignore[assignment]
+
+    # If launched via python.exe, detach and hide the inherited console as early as possible.
+    try:
+        hwnd = windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            windll.user32.ShowWindow(hwnd, 0)
+            windll.kernel32.FreeConsole()
+    except Exception:
+        pass
 
 from PySide6.QtGui import QFontDatabase, QIcon, QFont
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from wildcard_deck import theme
 from wildcard_deck.main_window import MainWindow
@@ -34,17 +38,38 @@ def main() -> int:
     setup_logging(app_dir)
     import logging
     log = logging.getLogger("wildcard_deck")
+
+    def _excepthook(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        details = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        log.critical("Unhandled exception:\n%s", details)
+        try:
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                QMessageBox.critical(
+                    None,
+                    "Wildcard Deck - 予期しないエラー",
+                    f"予期しないエラーが発生しました。\n\n{exc_value}\n\n詳細は logs フォルダを確認してください。",
+                )
+        except Exception:
+            pass
+
+    sys.excepthook = _excepthook
+
     app_id = "CompassLab.WildcardManager"
-    try:
-        windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
-    except Exception:
-        log.debug("Failed to set AppUserModelID", exc_info=True)
-    try:
-        hwnd = windll.kernel32.GetConsoleWindow()
-        if hwnd:
-            windll.user32.ShowWindow(hwnd, 0)
-    except Exception:
-        log.debug("Failed to hide console window", exc_info=True)
+    if windll is not None:
+        try:
+            windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        except Exception:
+            log.debug("Failed to set AppUserModelID", exc_info=True)
+        try:
+            hwnd = windll.kernel32.GetConsoleWindow()
+            if hwnd:
+                windll.user32.ShowWindow(hwnd, 0)
+        except Exception:
+            log.debug("Failed to hide console window", exc_info=True)
     app = QApplication(sys.argv)
     # 表示言語は QApplication 生成直後・ウィジェット生成前に確定させる。
     # 個々のウィジェットは表示イベントでカタログ翻訳される（wildcard_deck/i18n.py）。

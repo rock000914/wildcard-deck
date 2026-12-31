@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import (
     Qt,
+    QRectF,
     QTimer,
     QPoint,
     QItemSelection,
@@ -11,16 +14,21 @@ from PySide6.QtCore import (
     QModelIndex,
     QPropertyAnimation,
     QEasingCurve,
+    Signal,
 )
-from PySide6.QtGui import QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QImageReader, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
+    QDialog,
     QGraphicsOpacityEffect,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListView,
+    QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -113,8 +121,9 @@ class ApiStatusIndicator(QWidget):
 
 
 class ResponsivePixmapLabel(QLabel):
-    """リサイズ対応・角丸表示のサムネイルラベル。"""
+    """リサイズ対応・角丸表示のサムネイルラベル。左クリックで clicked シグナルを送出。"""
 
+    clicked = Signal()
     _CORNER_RADIUS = theme.RADIUS_CARD
 
     def __init__(self, *args, **kwargs):
@@ -123,7 +132,20 @@ class ResponsivePixmapLabel(QLabel):
 
     def setPixmap(self, pixmap: QPixmap | None) -> None:  # type: ignore[override]
         self._base_pixmap = pixmap
+        has_img = pixmap is not None and not pixmap.isNull()
+        self.setCursor(Qt.PointingHandCursor if has_img else Qt.ArrowCursor)
         self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if (
+            event.button() == Qt.LeftButton
+            and self._base_pixmap is not None
+            and not self._base_pixmap.isNull()
+        ):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -148,7 +170,251 @@ class ResponsivePixmapLabel(QLabel):
         painter.end()
 
 
-from PySide6.QtCore import QRectF  # noqa: E402
+class ThumbnailZoomDialog(QDialog):
+    """サムネイル拡大表示ダイアログ（原寸読込・フィット/ズーム切替・複数枚ページ送り）。"""
+
+    _ZOOM_STEPS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0)
+
+    def __init__(
+        self,
+        image_paths: list[str],
+        *,
+        current_index: int = 0,
+        title: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._paths = [str(p) for p in image_paths if p]
+        self._index = max(0, min(current_index, len(self._paths) - 1)) if self._paths else 0
+        self._base_title = title or "サムネイル"
+        self._pixmap = QPixmap()
+        self._fit_mode = True
+        self._zoom = 1.0
+
+        self.setWindowTitle(self._base_title)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setStyleSheet(f"QDialog {{ background: {theme.APP_BG}; }}")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+
+        # 上部情報バー
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        self.info_label = QLabel()
+        self.info_label.setStyleSheet(
+            f"color: {theme.TEXT}; font-size: {theme.FONT_SIZE}px; background: transparent;"
+        )
+        header.addWidget(self.info_label, 1)
+        self.zoom_label = QLabel()
+        self.zoom_label.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE + 1}px; background: transparent;"
+        )
+        header.addWidget(self.zoom_label)
+        root.addLayout(header)
+
+        # スクロール可能画像エリア
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(False)
+        self.scroll_area.setAlignment(Qt.AlignCenter)
+        self.scroll_area.setFrameShape(QFrame.NoFrame)
+        self.scroll_area.setStyleSheet(
+            f"QScrollArea {{ background: {theme.PANEL_MAIN}; border: 1px solid {theme.BORDER};"
+            f" border-radius: {theme.RADIUS_PANEL}px; }}"
+        )
+        self.image_label = QLabel()
+        self.image_label.setAlignment(Qt.AlignCenter)
+        self.image_label.setStyleSheet("background: transparent;")
+        self.image_label.setCursor(Qt.PointingHandCursor)
+        self.image_label.mousePressEvent = self._on_image_clicked  # type: ignore[method-assign]
+        self.scroll_area.setWidget(self.image_label)
+        root.addWidget(self.scroll_area, 1)
+
+        # 下部操作バー
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.prev_btn = QPushButton("◀ 前へ")
+        self.prev_btn.setFixedHeight(theme.BUTTON_HEIGHT - 4)
+        self.prev_btn.clicked.connect(lambda: self._step_page(-1))
+        self.page_label = QLabel()
+        self.page_label.setAlignment(Qt.AlignCenter)
+        self.page_label.setMinimumWidth(64)
+        self.page_label.setStyleSheet(f"color: {theme.TEXT_MUTED}; background: transparent;")
+        self.next_btn = QPushButton("次へ ▶")
+        self.next_btn.setFixedHeight(theme.BUTTON_HEIGHT - 4)
+        self.next_btn.clicked.connect(lambda: self._step_page(1))
+
+        footer.addWidget(self.prev_btn)
+        footer.addWidget(self.page_label)
+        footer.addWidget(self.next_btn)
+        footer.addStretch(1)
+
+        self.zoom_out_btn = QPushButton("−")
+        self.zoom_out_btn.setFixedSize(36, theme.BUTTON_HEIGHT - 4)
+        self.zoom_out_btn.clicked.connect(lambda: self._step_zoom(-1))
+        self.fit_btn = QPushButton("フィット")
+        self.fit_btn.setFixedHeight(theme.BUTTON_HEIGHT - 4)
+        self.fit_btn.clicked.connect(self._toggle_fit_or_actual)
+        self.zoom_in_btn = QPushButton("＋")
+        self.zoom_in_btn.setFixedSize(36, theme.BUTTON_HEIGHT - 4)
+        self.zoom_in_btn.clicked.connect(lambda: self._step_zoom(1))
+        self.close_btn = QPushButton("閉じる")
+        self.close_btn.setFixedHeight(theme.BUTTON_HEIGHT - 4)
+        self.close_btn.setMinimumWidth(88)
+        self.close_btn.setStyleSheet(theme.button("secondary"))
+        self.close_btn.clicked.connect(self.accept)
+
+        footer.addWidget(self.zoom_out_btn)
+        footer.addWidget(self.fit_btn)
+        footer.addWidget(self.zoom_in_btn)
+        footer.addSpacing(8)
+        footer.addWidget(self.close_btn)
+        root.addLayout(footer)
+
+        has_multi = len(self._paths) >= 2
+        self.prev_btn.setVisible(has_multi)
+        self.page_label.setVisible(has_multi)
+        self.next_btn.setVisible(has_multi)
+
+        # 画面サイズに収まる初期サイズを決定
+        screen = self.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        max_w = int(avail.width() * 0.85) if avail else 1200
+        max_h = int(avail.height() * 0.88) if avail else 900
+        self.resize(min(960, max_w), min(900, max_h))
+        self.setMinimumSize(420, 420)
+        self._load_current_image()
+
+    def _load_current_image(self) -> None:
+        if not self._paths:
+            self._pixmap = QPixmap()
+            self.image_label.setText("画像がありません")
+            self.image_label.adjustSize()
+            self.info_label.setText(self._base_title)
+            self.zoom_label.setText("")
+            return
+        path = Path(self._paths[self._index])
+        reader = QImageReader(str(path))
+        reader.setDecideFormatFromContent(True)
+        reader.setAutoTransform(True)
+        img = reader.read()
+        self._pixmap = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+        if self._pixmap.isNull():
+            self.image_label.setPixmap(QPixmap())
+            self.image_label.setText(f"画像を読み込めませんでした:\n{path.name}")
+            self.image_label.adjustSize()
+            self.info_label.setText(f"{self._base_title}  —  {path.name}")
+            self.zoom_label.setText("")
+        else:
+            self.info_label.setText(
+                f"{self._base_title}  —  {path.name} ({self._pixmap.width()}×{self._pixmap.height()})"
+            )
+            self._apply_display_size()
+        self.page_label.setText(f"{self._index + 1} / {len(self._paths)}")
+
+    def _apply_display_size(self) -> None:
+        if self._pixmap.isNull():
+            return
+        if self._fit_mode:
+            vp = self.scroll_area.viewport().size()
+            avail_w = max(64, vp.width() - 8)
+            avail_h = max(64, vp.height() - 8)
+            scaled = self._pixmap.scaled(avail_w, avail_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            ratio = scaled.width() / max(1, self._pixmap.width())
+            self.zoom_label.setText(f"フィット ({int(round(ratio * 100))}%)")
+            self.fit_btn.setText("100%")
+        else:
+            tw = max(1, int(round(self._pixmap.width() * self._zoom)))
+            th = max(1, int(round(self._pixmap.height() * self._zoom)))
+            scaled = self._pixmap.scaled(tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.zoom_label.setText(f"{int(round(self._zoom * 100))}%")
+            self.fit_btn.setText("フィット")
+        self.image_label.setPixmap(scaled)
+        self.image_label.resize(scaled.size())
+
+    def _toggle_fit_or_actual(self) -> None:
+        if self._fit_mode:
+            self._fit_mode = False
+            self._zoom = 1.0
+        else:
+            self._fit_mode = True
+        self._apply_display_size()
+
+    def _on_image_clicked(self, event) -> None:
+        if event.button() == Qt.LeftButton and not self._pixmap.isNull():
+            self._toggle_fit_or_actual()
+            event.accept()
+
+    def _step_zoom(self, direction: int) -> None:
+        if self._pixmap.isNull():
+            return
+        if self._fit_mode:
+            vp = self.scroll_area.viewport().size()
+            current_ratio = min(
+                max(64, vp.width() - 8) / max(1, self._pixmap.width()),
+                max(64, vp.height() - 8) / max(1, self._pixmap.height()),
+            )
+            self._fit_mode = False
+            self._zoom = current_ratio
+        if direction > 0:
+            nxt = next((z for z in self._ZOOM_STEPS if z > self._zoom + 0.01), self._ZOOM_STEPS[-1])
+        else:
+            nxt = next((z for z in reversed(self._ZOOM_STEPS) if z < self._zoom - 0.01), self._ZOOM_STEPS[0])
+        self._zoom = nxt
+        self._apply_display_size()
+
+    def _step_page(self, delta: int) -> None:
+        if len(self._paths) < 2:
+            return
+        self._index = (self._index + delta) % len(self._paths)
+        self._load_current_image()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._fit_mode and not self._pixmap.isNull():
+            self._apply_display_size()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._fit_mode and not self._pixmap.isNull():
+            self._apply_display_size()
+
+    def wheelEvent(self, event) -> None:
+        if event.modifiers() & Qt.ControlModifier:
+            delta = event.angleDelta().y()
+            if delta > 0:
+                self._step_zoom(1)
+            elif delta < 0:
+                self._step_zoom(-1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if key == Qt.Key_Left:
+            self._step_page(-1)
+            event.accept()
+            return
+        if key == Qt.Key_Right:
+            self._step_page(1)
+            event.accept()
+            return
+        if key in (Qt.Key_Plus, Qt.Key_Equal):
+            self._step_zoom(1)
+            event.accept()
+            return
+        if key == Qt.Key_Minus:
+            self._step_zoom(-1)
+            event.accept()
+            return
+        if key == Qt.Key_0:
+            self._fit_mode = True
+            self._apply_display_size()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class SlowWheelListView(QListView):
@@ -209,9 +475,16 @@ class SlowWheelListView(QListView):
         model = self.model()
         if model is None:
             return
-        target_row = target.row()
-        if target_row < 0:
+        row_count = model.rowCount()
+        if row_count <= 0:
+            self._anchor_row = None
             return
+        target_row = target.row()
+        if target_row < 0 or target_row >= row_count:
+            return
+        if anchor_row < 0 or anchor_row >= row_count:
+            anchor_row = min(max(0, anchor_row), row_count - 1)
+            self._anchor_row = anchor_row
 
         start_row = min(anchor_row, target_row)
         end_row = max(anchor_row, target_row)
@@ -234,6 +507,7 @@ class ToastPopup(QFrame):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.SubWindow)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.setObjectName("toastPopup")
         self.setStyleSheet(
             f"""
@@ -258,12 +532,24 @@ class ToastPopup(QFrame):
         self._opacity.setOpacity(0.0)
         self.setGraphicsEffect(self._opacity)
         self._anims: list[QPropertyAnimation] = []
+        self._dismiss_timer = QTimer(self)
+        self._dismiss_timer.setSingleShot(True)
+        self._dismiss_connected = False
 
     def show_for(self, ms: int = 2600) -> None:
+        self._dismiss_timer.stop()
+        if self._dismiss_connected:
+            try:
+                self._dismiss_timer.timeout.disconnect()
+            except Exception:
+                pass
+            self._dismiss_connected = False
         parent = self.parentWidget()
         if parent is None:
             self.show()
-            QTimer.singleShot(ms, self.close)
+            self._dismiss_timer.timeout.connect(self.close)
+            self._dismiss_connected = True
+            self._dismiss_timer.start(ms)
             return
         x = max(12, (parent.width() - self.width()) // 2)
         y = max(12, parent.height() - self.height() - 36)
@@ -278,7 +564,15 @@ class ToastPopup(QFrame):
         slide.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anims.append(slide)
         slide.start()
-        QTimer.singleShot(ms, lambda: self._fade_out((fade_in, slide)))
+        self._dismiss_timer.timeout.connect(lambda: self._fade_out((fade_in, slide)))
+        self._dismiss_connected = True
+        self._dismiss_timer.start(ms)
+
+    def closeEvent(self, event) -> None:
+        self._dismiss_timer.stop()
+        for anim in self._anims:
+            anim.stop()
+        super().closeEvent(event)
 
     def _fade_out(self, running) -> None:
         for a in running:

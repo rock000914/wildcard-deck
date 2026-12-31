@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedLayout,
     QVBoxLayout,
     QWidget,
     QLayout,
@@ -230,7 +231,7 @@ class TagEditorWidget(QWidget):
     _CHIP_H_SPACING = 4
     _CHIP_V_SPACING = 4
     _AREA_PADDING = 6
-    _AREA_MIN_ROWS = 6
+    _AREA_MIN_ROWS = 3
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -263,7 +264,7 @@ class TagEditorWidget(QWidget):
         # QScrollArea自体にborderを付けるとviewportの配置計算とQSSの枠線幅が
         # 一致せず、特に下端で枠線がviewportの背景に隠れてしまう(Qtの既知の挙動)。
         # そのため枠線専用のQFrameでスクロールエリアをラップし、描画を分離する。
-        self._BORDER_WIDTH = 3
+        self._BORDER_WIDTH = 1
         self.border_frame = QFrame()
         self.border_frame.setObjectName("tagBorderFrame")
         self.border_frame.setStyleSheet(
@@ -273,12 +274,17 @@ class TagEditorWidget(QWidget):
             f" border-radius: {theme.RADIUS_PANEL}px;"
             "}"
         )
-        border_layout = QVBoxLayout(self.border_frame)
-        border_layout.setContentsMargins(
+        self.empty_label = QLabel("タグなし")
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setStyleSheet(f"color: {theme.TEXT_MUTED}; background: transparent;")
+
+        self._content_stack = QStackedLayout(self.border_frame)
+        self._content_stack.setContentsMargins(
             self._BORDER_WIDTH, self._BORDER_WIDTH, self._BORDER_WIDTH, self._BORDER_WIDTH
         )
-        border_layout.setSpacing(0)
-        border_layout.addWidget(self.scroll_area)
+        self._content_stack.setSpacing(0)
+        self._content_stack.addWidget(self.empty_label)
+        self._content_stack.addWidget(self.scroll_area)
 
         self.flow_container = QWidget()
         self.flow_container.setStyleSheet("background: transparent;")
@@ -289,12 +295,8 @@ class TagEditorWidget(QWidget):
                                             self._AREA_PADDING, self._AREA_PADDING)
         self.scroll_area.setWidget(self.flow_container)
 
-        self.scroll_area.setFixedHeight(self._area_height() - self._BORDER_WIDTH * 2)
-
-        self.empty_label = QLabel("タグなし")
-        self.empty_label.setAlignment(Qt.AlignCenter)
-        self.empty_label.setStyleSheet(f"color: {theme.TEXT_MUTED}; background: transparent;")
-        self.empty_label.setParent(self.scroll_area)
+        area_h = self._area_height()
+        self.border_frame.setFixedHeight(area_h)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -313,14 +315,13 @@ class TagEditorWidget(QWidget):
         return rows * ch + (rows - 1) * self._CHIP_V_SPACING + self._AREA_PADDING * 2 + 6
 
     def sizeHint(self) -> QSize:
-        return QSize(320, self.help_label.sizeHint().height() + self._area_height() + 2)
+        return QSize(320, self._area_height() + 2)
 
     def minimumSizeHint(self) -> QSize:
         return self.sizeHint()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.empty_label.setGeometry(self.scroll_area.viewport().rect())
 
     MAX_CHIPS = 300
 
@@ -331,10 +332,11 @@ class TagEditorWidget(QWidget):
         self._chips.clear()
         self._tag_set.clear()
         if self._overflow_label is not None:
+            self.flow_layout.removeWidget(self._overflow_label)
             self._overflow_label.deleteLater()
             self._overflow_label = None
         for tag in tags[:self.MAX_CHIPS]:
-            self._append_tag(tag)
+            self._append_tag(tag, emit_changed=False)
         overflow = len(tags) - self.MAX_CHIPS
         if overflow > 0:
             self._overflow_label = QLabel(f"...他 {overflow} タグ", self.flow_container)
@@ -342,6 +344,7 @@ class TagEditorWidget(QWidget):
                 f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE}px; background: transparent; border: none;"
             )
             self.flow_layout.addWidget(self._overflow_label)
+        self.flow_layout.invalidate()
         self._refresh_empty_state()
         self.tagsChanged.emit()
 
@@ -359,17 +362,19 @@ class TagEditorWidget(QWidget):
         """削除モードに応じてタグエリアの枠線色を変更する"""
         if active:
             border_color = theme.DANGER
+            border_width = 2
         else:
             border_color = theme.BORDER
+            border_width = self._BORDER_WIDTH
         self.border_frame.setStyleSheet(
             "#tagBorderFrame {"
             f" background: {theme.PANEL_MAIN};"
-            f" border: {self._BORDER_WIDTH}px solid {border_color};"
+            f" border: {border_width}px solid {border_color};"
             f" border-radius: {theme.RADIUS_PANEL}px;"
             "}"
         )
 
-    def _append_tag(self, tag: str) -> None:
+    def _append_tag(self, tag: str, *, emit_changed: bool = True) -> None:
         clean = tag.strip()
         if not clean or clean in self._tag_set:
             return
@@ -383,15 +388,10 @@ class TagEditorWidget(QWidget):
         self._tag_set.add(clean)
         chip.set_select_mode(self._select_mode)
         chip.show()
-        # NOTE: addWidget() 内の addItem() が呼ぶ invalidate() は、この時点では
-        # まだ chip.show() 前なので isVisible()==False。FlowLayout._do_layout() は
-        # 「まだ表示されていないウィジェット」を (-9999, -9999) へ移動してスキップする
-        # 仕様のため、show() 前に走るレイアウトパスでは新規チップが画面外に飛ばされて
-        # しまう。show() の後にもう一度 invalidate() して、表示済み状態で
-        # 正しく再レイアウトされるようにする。
-        self.flow_layout.invalidate()
-        self._refresh_empty_state()
-        self.tagsChanged.emit()
+        if emit_changed:
+            self.flow_layout.invalidate()
+            self._refresh_empty_state()
+            self.tagsChanged.emit()
 
     def _on_chip_clicked(self, tag: str) -> None:
         # M2 修正: 親ウィンドウの実装を hasattr で仮定する代わりに
@@ -491,6 +491,8 @@ class TagEditorWidget(QWidget):
 
     def _refresh_empty_state(self) -> None:
         has_tags = bool(self._chips)
-        self.empty_label.setVisible(not has_tags)
-        if not has_tags:
-            self.empty_label.setGeometry(self.scroll_area.viewport().rect())
+        self._content_stack.setCurrentWidget(self.scroll_area if has_tags else self.empty_label)
+        if has_tags:
+            self.flow_layout.invalidate()
+            self.flow_layout.activate()
+            self.flow_container.updateGeometry()

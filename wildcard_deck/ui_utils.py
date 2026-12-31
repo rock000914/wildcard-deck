@@ -6,6 +6,7 @@ main_window.py と new_wildcard_dialog.py の両方で複製されていた
 from __future__ import annotations
 
 import logging
+import math
 import sys
 from pathlib import Path
 
@@ -28,14 +29,17 @@ def parse_int(text: str, default: int) -> int:
 
 
 def parse_float(text: str, default: float) -> float:
-    """数値入力欄のテキストを float へ変換する。空欄・変換失敗時は default。"""
+    """数値入力欄のテキストを float へ変換する。空欄・変換失敗・NaN/Inf 時は default。"""
     s = (text or "").strip()
     if not s:
         return default
     try:
-        return float(s)
+        val = float(s)
     except ValueError:
         return default
+    if not math.isfinite(val):
+        return default
+    return val
 
 
 def add_search_history(history: list[str] | None, query: str, limit: int = 10) -> list[str]:
@@ -51,8 +55,11 @@ def add_search_history(history: list[str] | None, query: str, limit: int = 10) -
 def _delete_selected_text(widget) -> None:
     """テキストウィジェットの選択範囲を削除する。
     QLineEdit/QTextEdit/QPlainTextEdit いずれでも動作する。
-    以前は widget.deleteLater() を呼んでしまい、ウィジェット自体を破棄していた（重大バグ）。
+    読取専用ウィジェットでは変更しない。
     """
+    is_ro = getattr(widget, "isReadOnly", None)
+    if callable(is_ro) and is_ro():
+        return
     if hasattr(widget, "textCursor"):
         cursor = widget.textCursor()
         if cursor is not None and cursor.hasSelection():
@@ -68,21 +75,30 @@ def setup_japanese_context_menu(widget: QWidget) -> None:
 
     以前の実装は「削除」アクションの callback に ``w.deleteLater`` を渡しており、
     右クリック→削除で入力フィールドそのものが消える重大バグがあった。
-    ここでは選択テキスト削除に修正している。
+    ここでは選択テキスト削除に修正し、読取専用時は編集系項目を無効化する。
     """
 
     def show_menu(w: QWidget, pos) -> None:
+        is_ro = getattr(w, "isReadOnly", None)
+        read_only = bool(is_ro()) if callable(is_ro) else False
         menu = QMenu(w)
-        menu.addAction("元に戻す", w.undo).setShortcut(QKeySequence("Ctrl+Z"))
-        menu.addAction("やり直し", w.redo).setShortcut(QKeySequence("Ctrl+Y"))
+        act_undo = menu.addAction("元に戻す", w.undo)
+        act_undo.setShortcut(QKeySequence("Ctrl+Z"))
+        act_redo = menu.addAction("やり直し", w.redo)
+        act_redo.setShortcut(QKeySequence("Ctrl+Y"))
         menu.addSeparator()
-        menu.addAction("切り取り", w.cut).setShortcut(QKeySequence("Ctrl+X"))
+        act_cut = menu.addAction("切り取り", w.cut)
+        act_cut.setShortcut(QKeySequence("Ctrl+X"))
         menu.addAction("コピー", w.copy).setShortcut(QKeySequence("Ctrl+C"))
-        menu.addAction("貼り付け", w.paste).setShortcut(QKeySequence("Ctrl+V"))
+        act_paste = menu.addAction("貼り付け", w.paste)
+        act_paste.setShortcut(QKeySequence("Ctrl+V"))
         menu.addSeparator()
-        menu.addAction("削除", lambda w=w: _delete_selected_text(w))
+        act_del = menu.addAction("削除", lambda w=w: _delete_selected_text(w))
         menu.addSeparator()
         menu.addAction("すべて選択", w.selectAll).setShortcut(QKeySequence("Ctrl+A"))
+        if read_only:
+            for act in (act_undo, act_redo, act_cut, act_paste, act_del):
+                act.setEnabled(False)
         menu.exec(w.mapToGlobal(pos))
 
     class _ContextMenuFilter(QObject):
@@ -109,7 +125,7 @@ def open_in_file_manager(path: Path | str, *, select: bool = False) -> bool:
         try:
             path_str = str(p)
             if select and p.exists():
-                subprocess.Popen(f'explorer.exe /select,"{path_str}"', shell=True)
+                subprocess.Popen(["explorer.exe", f"/select,{path_str}"])
             elif p.exists():
                 subprocess.Popen(["explorer.exe", path_str])
             else:

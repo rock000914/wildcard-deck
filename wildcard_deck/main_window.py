@@ -75,7 +75,7 @@ from .icons import icon_folder, icon_home, icon_lora, icon_new_card, icon_panel,
 from . import theme
 from . import i18n
 from .models import AppSettings, WildcardEntry
-from .repository import CONFLICT_POLICIES, OperationCancelledError, WildcardRepository, ensure_thumbnail_destination, move_to_trash, next_gallery_slot, sidecar_metadata_path, strip_lora_tags, parse_prompt_tags, extract_lora_names, replace_lora_name, validate_lora_replacement_name, backup_existing_thumbnail, thumbnail_backup_destination, THUMB_BACKUP_SUBDIR, _safe_resolve_path, build_thumbnail_gallery_index, thumbnail_folder_listing, atomic_write_text
+from .repository import CONFLICT_POLICIES, OperationCancelledError, WildcardRepository, ensure_thumbnail_destination, move_to_trash, next_gallery_slot, sidecar_metadata_path, strip_lora_tags, parse_prompt_tags, extract_lora_names, replace_lora_name, validate_lora_replacement_name, backup_existing_thumbnail, thumbnail_backup_destination, THUMB_BACKUP_SUBDIR, _safe_resolve_path, build_thumbnail_gallery_index, lookup_thumbnail_gallery, thumbnail_folder_listing, atomic_write_text, safe_replace
 from .thumbnail_model import ThumbnailListModel, ThumbnailItemDelegate, ThumbnailCardDelegate, CARD_TITLE_HEIGHT, CARD_FRAME_PADDING, lora_name_key, thumbnail_paths_equal, entry_lost_loras
 from .thumbnail_workers import ThumbnailLoadSignals, ThumbnailLoadTask, EntryContentLoadSignals, EntryContentLoadTask, PreviewLoadSignals, PreviewLoadTask, cover_crop
 from .tag_editor import FlowLayout, TagChip, TagEditorWidget
@@ -104,6 +104,14 @@ from .random_generation_dialog import RandomGenerationDialog
 from .ui_utils import add_search_history, parse_float, parse_int
 from .generation_service import GenerationServiceController
 from .integrity import collect_integrity_report, startup_integrity_warnings
+from .prompt_modifier import (
+    ANGLE_PRESETS,
+    ANGLE_PRESET_MAP,
+    EXPRESSION_PRESETS,
+    EXPRESSION_PRESET_MAP,
+    ModifyResult,
+    apply_modifiers,
+)
 
 log = logging.getLogger(__name__)
 
@@ -201,6 +209,9 @@ class FolderTreeWidget(QTreeWidget):
     folder_move_requested = Signal(str, str)  # (src_key, dest_parent_key)
 
     def dropEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if event.source() is not self:
+            event.ignore()
+            return
         source = self.currentItem()
         pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
         target = self.itemAt(pos)
@@ -285,6 +296,8 @@ class MainWindow(QMainWindow):
     lora_base_scan_done = Signal(object)
     # スキャン途中の部分結果（ill/aniバッジを先に出すため）
     lora_base_scan_progress = Signal(object)
+    # 名前走査直後（約0.1〜0.2秒）に確定したLOST集合を最速で返す
+    lora_lost_scan_done = Signal(object)
 
     def __init__(self, app_dir: Path):
         super().__init__()
@@ -308,6 +321,7 @@ class MainWindow(QMainWindow):
         self.search_cache: dict[str, str] = {}
         self.toast_popup: ToastPopup | None = None
         self.is_edit_mode = False
+        self._is_content_loading = False
         self.cached_load_thread: QThread | None = None
         self.rescan_thread: QThread | None = None
         self.rescan_worker: RescanWorker | None = None
@@ -352,10 +366,18 @@ class MainWindow(QMainWindow):
         self._show_lost_only = False
         # ベースモデルスキャンの多重起動ガード（ワーカースレッド実行中フラグ）
         self._lora_base_scan_running = False
+        # LOST判定だけはファイル名走査直後（0.2秒以内）に完了扱いとする
+        self._lora_lost_scan_running = False
+        self._lora_header_cache_file = app_dir / "lora_header_cache.json"
         self.lora_base_scan_done.connect(self._apply_lora_base_model_result)
         self.lora_base_scan_progress.connect(self._apply_lora_base_model_progress)
+        self.lora_lost_scan_done.connect(self._apply_lora_lost_ready)
         self._startup_load_requested = False
         self._startup_integrity_checked = False
+        self._startup_rescan_scheduled = False
+        self._startup_rescan_timer = QTimer(self)
+        self._startup_rescan_timer.setSingleShot(True)
+        self._startup_rescan_timer.timeout.connect(lambda: self.rescan_library(automatic=True))
         # rescan_library の完了コールバックで参照されるため、
         # 初期化前に _on_rescan_finished が発火しても AttributeError に
         # ならないよう __init__ で初期化しておく（B4 修正）。
@@ -374,6 +396,13 @@ class MainWindow(QMainWindow):
         # sd-webui API は単一画像生成しかサポートしないため、アプリ側で
         # キューイングして順次生成する。
         self._thumbnail_batch_queue: list[WildcardEntry] = []
+        self._thumbnail_batch_job_map: dict[str, object] = {}
+        from .thumbnail_presets import ThumbnailGenerationOptions
+        self._last_thumb_gen_options = ThumbnailGenerationOptions.from_dict(
+            getattr(self.settings, "thumb_gen_options", None),
+            fallback_folder=self.settings.random_character_root or "",
+            fallback_include_subfolders=bool(self.settings.random_character_include_subfolders),
+        )
         self._thumbnail_batch_total: int = 0
         self._thumbnail_batch_use_random: bool = False
         self._thumbnail_batch_weight_names: set[str] | None = None
@@ -460,7 +489,9 @@ class MainWindow(QMainWindow):
             }}
             QTreeView::branch {{ background: transparent; }}
             QTreeView::branch:selected, QTreeView::branch:selected:active,
-            QTreeView::branch:selected:!active {{ background: {theme.SELECTED}; }}
+            QTreeView::branch:selected:!active,
+            QTreeView::branch:selected:hover,
+            QTreeView::branch:selected:hover:active {{ background: {theme.SELECTED}; }}
             /* ホバーも行全体で塗る。::item:hover を書くと Qt は枝葉セル
                （branch）だけ既定の薄い四角を塗り、行本体は無変化になる。
                インデント帯に浮く小さな灰色箱が「変なハイライト」として
@@ -469,7 +500,8 @@ class MainWindow(QMainWindow):
                 background: {theme.HOVER_BG};
                 border-radius: 0;
             }}
-            QTreeView::branch:hover {{ background: {theme.HOVER_BG}; }}
+            QTreeView::branch:hover:!selected {{ background: {theme.HOVER_BG}; }}
+            {theme.tree_branch_style()}
             /* 選択行の上でホバーしても選択色を維持する（薄めて選別不能にしない） */
             QTreeView#folderTree::item:selected:hover,
             QTreeView#folderTree::item:selected:hover:active {{
@@ -480,13 +512,20 @@ class MainWindow(QMainWindow):
             QTreeView#folderTree::item, QListWidget#loraCloud::item {{
                 height: {theme.LIST_ROW_HEIGHT}px;
             }}
+            QTreeView#folderTree QHeaderView {{
+                background: {theme.PANEL_MAIN};
+                border: none;
+                border-bottom: 1px solid {theme.BORDER};
+                border-top-left-radius: {theme.RADIUS_PANEL - 1}px;
+                border-top-right-radius: {theme.RADIUS_PANEL - 1}px;
+            }}
             QHeaderView::section {{
                 background: transparent;
                 color: {theme.TEXT_MUTED};
-                font-size: {theme.HEADING_SIZE}px;
+                font-size: {theme.SMALL_SIZE + 1}px;
                 font-weight: 600;
                 border: none;
-                padding: {theme.SPACE_SM}px {theme.SPACE}px;
+                padding: 5px {theme.SPACE}px;
             }}
             """
         )
@@ -500,8 +539,8 @@ class MainWindow(QMainWindow):
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("検索: ファイル名 / 本文 / カスタムタグ / lora:名前")
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setMinimumWidth(200)
-        self.search_edit.setMaximumWidth(640)
+        self.search_edit.setMinimumWidth(220)
+        self.search_edit.setMaximumWidth(16777215)
         self.search_edit.setFixedHeight(TOOLBAR_BUTTON_SIZE)
         # ツールバー行の高さに揃える（基底の入力欄は36pxなので here で差し替える）
         self.search_edit.setStyleSheet(theme.input_field(content_height=UI_BUTTON_HEIGHT))
@@ -523,7 +562,7 @@ class MainWindow(QMainWindow):
         self.thumbnail_size_slider.setMinimumWidth(140)
         self.thumbnail_size_slider.setMaximumWidth(220)
         self.thumbnail_size_slider.setToolTip("サムネイルサイズ　（Ctrl+- / Ctrl+= でも調整可）")
-        self.thumbnail_size_slider.setStyleSheet(theme.slider())
+        self.thumbnail_size_slider.setStyleSheet(f"QSlider {{ background: transparent; }} {theme.slider()}")
         # ドラッグ中は毎ピクセル再レイアウトになると重いので、止まってから適用する
         self._size_apply_timer = QTimer(self)
         self._size_apply_timer.setSingleShot(True)
@@ -533,14 +572,15 @@ class MainWindow(QMainWindow):
         self.thumbnail_size_slider.valueChanged.connect(self._on_thumbnail_size_slid)
         self.thumbnail_size_display = QLabel()
         self.thumbnail_size_display.setAlignment(Qt.AlignCenter)
-        self.thumbnail_size_display.setFixedSize(56, theme.CHIP_HEIGHT)
+        self.thumbnail_size_display.setFixedSize(62, theme.CHIP_HEIGHT)
         self.thumbnail_size_display.setStyleSheet(f"QLabel {{ {theme.chip()} }}")
         self._update_thumbnail_size_display(self.settings.thumbnail_size)
 
         self.size_group = QWidget()
+        self.size_group.setStyleSheet("QWidget { background: transparent; }")
         self.size_group.setFixedHeight(theme.CHIP_HEIGHT + 4)
         size_layout = QHBoxLayout(self.size_group)
-        size_layout.setContentsMargins(0, 0, 0, 0)
+        size_layout.setContentsMargins(0, 0, 6, 0)
         size_layout.setSpacing(theme.GAP_PAIR)
         # ステータスバーがこの群を引き伸ばすと、バーと数値表示の間に隙間が
         # 生まれて「別々の部品」に見える。先頭ストレッチで群を右に固める。
@@ -666,20 +706,16 @@ class MainWindow(QMainWindow):
 
         self.top_controls = QWidget()
         self.top_controls.setObjectName("topControls")
-        self.top_controls.setFixedHeight(TOOLBAR_HEIGHT)
+        self.top_controls.setFixedHeight(TOOLBAR_HEIGHT + 4)
         self.top_controls.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         toolbar_layout = QHBoxLayout(self.top_controls)
-        toolbar_layout.setContentsMargins(4, 2, 4, 2)
+        toolbar_layout.setContentsMargins(8, 5, 8, 5)
         # 間隔は2段組: 同じ役割のペアは GAP_PAIR、役割の違う塊の間は GAP_CLUSTER。
-        # addSpacing は基底 spacing に足されるので、差分だけたす。
         toolbar_layout.setSpacing(theme.GAP_PAIR)
         cluster_gap = theme.GAP_CLUSTER - theme.GAP_PAIR
-        # 左=ペイン開閉、中央=検索、右=作成系 → 状態 → パネル開閉 → 設定。
-        # サムネイルサイズはステータスバー右へ移したので、ここでは幅を使わない。
         toolbar_layout.addWidget(self.pane_tab_group)
         toolbar_layout.addSpacing(cluster_gap)
         toolbar_layout.addWidget(self.search_edit, 1)
-        toolbar_layout.addStretch(1)
         toolbar_layout.addSpacing(cluster_gap)
         toolbar_layout.addWidget(self.random_generation_button)
         toolbar_layout.addWidget(self.new_wildcard_button)
@@ -709,7 +745,7 @@ class MainWindow(QMainWindow):
         tree_header.setSectionsClickable(False)
         tree_header.setSectionResizeMode(0, QHeaderView.Stretch)
         tree_header.setSectionResizeMode(1, QHeaderView.Fixed)
-        self.folder_tree.setColumnWidth(1, 46)
+        self.folder_tree.setColumnWidth(1, 56)
         self.folder_tree.setItemDelegateForColumn(1, TreeCountDelegate(self.folder_tree))
         self.folder_tree.itemSelectionChanged.connect(self._on_folder_changed)
         self.folder_tree.itemExpanded.connect(self._on_folder_item_expanded)
@@ -720,7 +756,7 @@ class MainWindow(QMainWindow):
         self.folder_tree.setDefaultDropAction(Qt.IgnoreAction)
         self.folder_tree.setDragEnabled(True)
         self.folder_tree.setMinimumWidth(0)
-        self.folder_tree.setIndentation(12)
+        self.folder_tree.setIndentation(16)
         self.folder_tree.setAnimated(False)
         self.folder_tree.setRootIsDecorated(True)
         self.folder_tree.setExpandsOnDoubleClick(True)
@@ -734,7 +770,8 @@ class MainWindow(QMainWindow):
         # フォルダツリーとLoRAフィルタの縦配分はドラッグで調整し、ui_state.jsonに保存する
         self.left_split = QSplitter(Qt.Vertical)
         self.left_split.setChildrenCollapsible(False)
-        self.left_split.setHandleWidth(6)
+        self.left_split.setHandleWidth(4)
+        self.left_split.setStyleSheet("QSplitter::handle { background: transparent; }")
 
         self.folder_tree_container = QWidget()
         folder_container_layout = QVBoxLayout(self.folder_tree_container)
@@ -745,19 +782,18 @@ class MainWindow(QMainWindow):
 
         self.lora_container = QWidget()
         lora_container_layout = QVBoxLayout(self.lora_container)
-        lora_container_layout.setContentsMargins(4, 2, 4, 4)
-        lora_container_layout.setSpacing(2)
+        lora_container_layout.setContentsMargins(4, 6, 4, 4)
+        lora_container_layout.setSpacing(6)
         lora_header_layout = QHBoxLayout()
-        lora_header_layout.setContentsMargins(0, 0, 0, 0)
+        lora_header_layout.setContentsMargins(2, 0, 0, 0)
         lora_title = QLabel("LoRAフィルタ")
-        lora_title.setStyleSheet(f"QLabel {{ {theme.heading()} }}")
+        lora_title.setStyleSheet(theme.heading())
         lora_header_layout.addWidget(lora_title)
         lora_header_layout.addStretch(1)
-        self.lora_deselect_all = QCheckBox("すべて外す")
-        self.lora_deselect_all.setChecked(True)
-        # ネイティブのチェック印はダークテーマで潰えて見えるため、状態を面で見せる
-        self.lora_deselect_all.setStyleSheet(theme.checkbox())
-        self.lora_deselect_all.toggled.connect(self._on_lora_deselect_all)
+        self.lora_deselect_all = QPushButton("すべて外す")
+        self.lora_deselect_all.setStyleSheet(theme.subtle_button(22))
+        self.lora_deselect_all.setEnabled(False)
+        self.lora_deselect_all.clicked.connect(lambda: self._on_lora_deselect_all(True))
         lora_header_layout.addWidget(self.lora_deselect_all)
         lora_container_layout.addLayout(lora_header_layout)
         self.lora_filter_search = QLineEdit()
@@ -767,7 +803,10 @@ class MainWindow(QMainWindow):
         self.lora_filter_search.textChanged.connect(self._filter_lora_cloud)
         lora_container_layout.addWidget(self.lora_filter_search)
         self.lora_cloud = QListWidget()
+        self.lora_cloud.setProperty("i18n_skip_items", True)
         self.lora_cloud.setObjectName("loraCloud")
+        self.lora_cloud.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.lora_cloud.setTextElideMode(Qt.ElideRight)
         self.lora_cloud.setContextMenuPolicy(Qt.CustomContextMenu)
         self.lora_cloud.customContextMenuRequested.connect(self._show_lora_cloud_context_menu)
         self.lora_cloud.itemChanged.connect(self._on_lora_item_changed)
@@ -775,15 +814,16 @@ class MainWindow(QMainWindow):
 
         # BaseModelフィルタはカード一覧にも効く全体フィルタなので、左パネルの最上部（ツリーより上）に置く
         model_caption = QLabel("BaseModelで絞り込み")
-        model_caption.setStyleSheet(f"QLabel {{ {theme.note()} }}")
+        model_caption.setStyleSheet(theme.heading())
         self.model_filter_combo = NoWheelComboBox()
         self.model_filter_combo.setToolTip("各LoRAのcm-info.jsonのBaseModelでカード一覧を絞り込む")
         self.model_filter_combo.currentIndexChanged.connect(lambda _idx: self.schedule_apply_filters())
         self._repopulate_model_filter_combo()
+
         model_filter_block = QWidget()
         model_filter_layout = QVBoxLayout(model_filter_block)
-        model_filter_layout.setContentsMargins(4, 2, 4, 4)
-        model_filter_layout.setSpacing(2)
+        model_filter_layout.setContentsMargins(4, 2, 4, 8)
+        model_filter_layout.setSpacing(4)
         model_filter_layout.addWidget(model_caption)
         model_filter_layout.addWidget(self.model_filter_combo)
 
@@ -826,12 +866,14 @@ class MainWindow(QMainWindow):
         center_layout.addWidget(self.card_view, 1)
         self.splitter.addWidget(center)
 
-        self.right_panel = QWidget()
+        self.right_panel = QFrame()
+        self.right_panel.setObjectName("rightDetailPanel")
+        self.right_panel.setStyleSheet(theme.panel("rightDetailPanel", theme.PANEL_SIDE))
         self.right_panel.setMinimumWidth(180)
         self.right_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         right_layout = QVBoxLayout(self.right_panel)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(UI_SECTION_SPACING)
+        right_layout.setContentsMargins(2, 2, 2, 2)
+        right_layout.setSpacing(0)
 
         right_scroll = QScrollArea()
         right_scroll.setWidgetResizable(True)
@@ -841,69 +883,86 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(right_scroll, 1)
 
         right_content = QWidget()
+        right_content.setObjectName("rightDetailSurface")
+        right_content.setStyleSheet("QWidget#rightDetailSurface { background: transparent; border: none; }")
         right_scroll.setWidget(right_content)
         right_content_layout = QVBoxLayout(right_content)
-        right_content_layout.setContentsMargins(0, 0, 0, 0)
-        right_content_layout.setSpacing(UI_SECTION_SPACING)
+        right_content_layout.setContentsMargins(10, 10, 10, 10)
+        right_content_layout.setSpacing(10)
 
-        self.path_label = QLabel("ファイル未選択")
+        def _make_detail_divider() -> QFrame:
+            line = QFrame()
+            line.setObjectName("detailDivider")
+            line.setFrameShape(QFrame.NoFrame)
+            line.setFixedHeight(1)
+            line.setStyleSheet(f"QFrame#detailDivider {{ background: {theme.BORDER}; border: none; }}")
+            return line
+
+        self.detail_title_label = QLabel("カード未選択")
+        self.detail_title_label.setMinimumWidth(0)
+        self.detail_title_label.setWordWrap(False)
+        self.detail_title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.detail_title_label.setStyleSheet(theme.title_label())
+
+        self.path_label = QLabel("")
         self.path_label.setMinimumWidth(0)
-        self.path_label.setMinimumHeight(42)
         self.path_label.setWordWrap(False)
         self.path_label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        self.path_label.setIndent(12)
         self.path_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.path_label.setStyleSheet(
-            f"QLabel {{ background: {theme.PANEL_MAIN}; border: 1px solid {theme.BORDER};"
-            f" border-radius: {theme.RADIUS_CONTROL}px; color: {theme.TEXT_MUTED};"
-            f" font-size: {theme.SMALL_SIZE + 1}px; }}"
+            f"QLabel {{ background: transparent; color: {theme.TEXT_SUBTLE};"
+            f" font-size: {theme.SMALL_SIZE}px; }}"
         )
-        self._path_label_text = "ファイル未選択"
+        self.path_label.hide()
+        self._path_label_text = ""
 
         preview_panel = QFrame()
         preview_panel.setObjectName("detailPreviewPanel")
         preview_panel.setMinimumWidth(0)
-        preview_panel.setStyleSheet(theme.panel("detailPreviewPanel", theme.PANEL_SIDE))
+        preview_panel.setStyleSheet("QFrame#detailPreviewPanel { background: transparent; border: none; }")
         preview_layout = QVBoxLayout(preview_panel)
-        preview_layout.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y, UI_CARD_PADDING_X, UI_CARD_PADDING_Y)
-        preview_layout.setSpacing(UI_SECTION_SPACING)
+        preview_layout.setContentsMargins(0, 0, 0, 0)
+        preview_layout.setSpacing(6)
 
         self.thumbnail_label = ResponsivePixmapLabel("サムネイルなし")
         self.thumbnail_label.setAlignment(Qt.AlignCenter)
-        # プレビューを一段小さくし、下段（タグ・元テキスト面板）の縦空間を確保する
-        self.thumbnail_label.setMinimumHeight(320)
-        self.thumbnail_label.setMaximumHeight(440)
+        self.thumbnail_label.clicked.connect(self._open_thumbnail_zoom)
+        # 1280x800 でもコピー・元テキストへスムーズに届く縦サイズバランス
+        self.thumbnail_label.setMinimumHeight(200)
+        self.thumbnail_label.setMaximumHeight(320)
         self.thumbnail_label.setMinimumWidth(0)
         self.thumbnail_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.thumbnail_label.setStyleSheet(
             f"border: 1px solid {theme.BORDER}; border-radius: {theme.RADIUS_CARD}px;"
-            f" background: {theme.APP_BG};"
+            f" background: {theme.APP_BG}; color: {theme.TEXT_SUBTLE};"
         )
         preview_layout.addWidget(self.thumbnail_label)
+        preview_layout.addWidget(self.detail_title_label)
         preview_layout.addWidget(self.path_label)
 
-        preview_layout.addWidget(QLabel("LoRA"))
+        lora_section_label = QLabel("LoRA")
+        lora_section_label.setStyleSheet(theme.heading("margin-top: 4px;"))
+        preview_layout.addWidget(lora_section_label)
         self.lora_list = QListWidget()
+        self.lora_list.setProperty("i18n_skip_items", True)
         self._apply_lora_list_height(0)
         self.lora_list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.lora_list.setMinimumWidth(0)
         self.lora_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.lora_list.customContextMenuRequested.connect(self._show_lora_context_menu)
         preview_layout.addWidget(self.lora_list)
-        # プレビュー欄は中身に必要な高さだけを使う。stretch を与えると、
-        # 縦長ウィンドウでLoRA欄の下に余白が集中して詳細パネルを押し広げる。
         right_content_layout.addWidget(preview_panel)
+        right_content_layout.addWidget(_make_detail_divider())
 
         editor_panel = QFrame()
         editor_panel.setObjectName("detailEditorPanel")
         editor_panel.setMinimumWidth(0)
-        editor_panel.setStyleSheet(theme.panel("detailEditorPanel", theme.PANEL_SIDE))
+        editor_panel.setStyleSheet("QFrame#detailEditorPanel { background: transparent; border: none; }")
         editor_layout = QVBoxLayout(editor_panel)
-        editor_layout.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y, UI_CARD_PADDING_X, UI_CARD_PADDING_Y)
-        editor_layout.setSpacing(UI_SECTION_SPACING)
+        editor_layout.setContentsMargins(0, 0, 0, 0)
+        editor_layout.setSpacing(8)
         copy_buttons_row = QHBoxLayout()
-        # コピー2つは同じ役割のペア。面板のセクション間隔（16）ではなくクラスタ間隔で寄せる
-        copy_buttons_row.setSpacing(theme.GAP_CLUSTER)
+        copy_buttons_row.setSpacing(theme.GAP_PAIR + 2)
         self.copy_all_with_lora_button = QPushButton("LoRAありでコピー")
         self.copy_all_with_lora_button.setToolTip("カード本文を <lora:...> タグ付きのままコピー")
         self.copy_all_with_lora_button.clicked.connect(lambda: self.copy_all_text(True))
@@ -914,7 +973,6 @@ class MainWindow(QMainWindow):
         self.copy_all_without_lora_button.setMinimumWidth(0)
         self.copy_all_with_lora_button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.copy_all_without_lora_button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        # 仕様①の階層: 主操作(LoRAあり)=Primary / 副操作=Secondary
         self.copy_all_with_lora_button.setStyleSheet(theme.button("primary"))
         self.copy_all_without_lora_button.setStyleSheet(theme.button("secondary"))
         copy_buttons_row.addWidget(self.copy_all_with_lora_button)
@@ -923,45 +981,168 @@ class MainWindow(QMainWindow):
         self.custom_tags_edit.setMinimumWidth(0)
         editor_layout.addWidget(self.custom_tags_edit)
         self.custom_tags_edit.hide()
-        editor_layout.addWidget(QLabel("プロンプトタグ"))
+        prompt_tags_heading = QLabel("プロンプトタグ")
+        prompt_tags_heading.setStyleSheet(theme.heading())
+        editor_layout.addWidget(prompt_tags_heading)
         self.prompt_tags_edit = TagEditorWidget()
         self.prompt_tags_edit.setMinimumWidth(0)
         self.prompt_tags_edit.tagsChanged.connect(self._sync_editor_from_prompt_tags)
         self.prompt_tags_edit.searchRequested.connect(self._search_by_tag)
-        # コピー成否のトースト。QToolTip はマウス移動で消えて読めないため、
-        # ウィンドウ下部に出る ToastPopup を使う（ユーザー指摘の「短い」対策）
         self.prompt_tags_edit.tagCopied.connect(lambda t: self.show_toast(f"コピー: {t}", 4000))
         editor_layout.addWidget(self.prompt_tags_edit)
-        # 階層順にコピーはタグの下（読む→使う順）
+
+        # コピー出力時アングル・表情変更パネル（元本文や .txt は一切変更しない）
+        modifier_panel = QFrame()
+        modifier_panel.setObjectName("detailModifierPanel")
+        modifier_panel.setMinimumWidth(0)
+        modifier_panel.setStyleSheet("QFrame#detailModifierPanel { background: transparent; border: none; }")
+        modifier_layout = QVBoxLayout(modifier_panel)
+        modifier_layout.setContentsMargins(0, 0, 0, 0)
+        modifier_layout.setSpacing(4)
+
+        compact_combo_style = f"""
+            QComboBox {{
+                background: {theme.PANEL_MAIN};
+                border: 1px solid {theme.BORDER};
+                border-radius: {theme.RADIUS_CONTROL}px;
+                color: {theme.TEXT};
+                font-size: {theme.SMALL_SIZE + 1}px;
+                padding: 0px 6px;
+                min-height: 24px;
+                max-height: 24px;
+            }}
+            QComboBox:hover {{ border-color: {theme.BORDER_STRONG}; }}
+            QComboBox:focus {{ border-color: {theme.ACCENT}; }}
+            QComboBox::drop-down {{ border: none; width: 18px; }}
+            QComboBox QAbstractItemView {{
+                background: {theme.PANEL_MAIN};
+                border: 1px solid {theme.BORDER};
+                color: {theme.TEXT};
+                selection-background-color: {theme.SELECTED};
+            }}
+        """
+        compact_btn_style = f"""
+            QPushButton {{
+                background: transparent;
+                border: 1px solid {theme.BORDER};
+                border-radius: {theme.RADIUS_CONTROL}px;
+                color: {theme.TEXT_MUTED};
+                font-size: {theme.SMALL_SIZE + 1}px;
+                padding: 0px;
+                min-height: 22px;
+                max-height: 22px;
+            }}
+            QPushButton:hover {{ background: {theme.GHOST_HOVER}; border-color: {theme.BORDER_STRONG}; color: {theme.TEXT}; }}
+            QPushButton:pressed {{ background: {theme.GHOST_PRESSED}; }}
+            QPushButton:disabled {{ color: {theme.BORDER_STRONG}; border-color: {theme.BORDER}; }}
+        """
+        compact_label_style = f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE + 1}px; background: transparent; border: none;"
+
+        def _make_modifier_row(label_text: str, presets, on_random, on_reset):
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(4)
+            lbl = QLabel(label_text)
+            lbl.setFixedWidth(48)
+            lbl.setStyleSheet(compact_label_style)
+            combo = NoWheelComboBox()
+            combo.setMinimumWidth(0)
+            combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            combo.setStyleSheet(compact_combo_style)
+            for preset in presets:
+                combo.addItem(preset.label, preset.key)
+            combo.currentIndexChanged.connect(self._on_modifier_changed)
+            rand_btn = QPushButton()
+            rand_btn.setIcon(icon_random(text_gap=False))
+            rand_btn.setIconSize(QSize(14, 14))
+            rand_btn.setFixedSize(24, 24)
+            rand_btn.setToolTip("ランダムに選択")
+            rand_btn.setStyleSheet(compact_btn_style)
+            rand_btn.clicked.connect(on_random)
+            reset_btn = QPushButton("↺")
+            reset_btn.setFixedSize(24, 24)
+            reset_btn.setToolTip("元のままに戻す")
+            reset_btn.setEnabled(False)
+            reset_btn.setStyleSheet(compact_btn_style)
+            reset_btn.clicked.connect(on_reset)
+            row.addWidget(lbl)
+            row.addWidget(combo, 1)
+            row.addWidget(rand_btn)
+            row.addWidget(reset_btn)
+            return row, combo, rand_btn, reset_btn
+
+        angle_row, self.angle_combo, self.angle_random_button, self.angle_reset_button = _make_modifier_row(
+            "アングル", ANGLE_PRESETS, self._randomize_angle, self._reset_angle
+        )
+        expr_row, self.expression_combo, self.expression_random_button, self.expression_reset_button = _make_modifier_row(
+            "表情", EXPRESSION_PRESETS, self._randomize_expression, self._reset_expression
+        )
+        modifier_layout.addLayout(angle_row)
+        modifier_layout.addLayout(expr_row)
+
+        self.modifier_preview_container = QWidget()
+        self.modifier_preview_container.setMinimumWidth(0)
+        preview_box_layout = QVBoxLayout(self.modifier_preview_container)
+        preview_box_layout.setContentsMargins(0, 2, 0, 0)
+        preview_box_layout.setSpacing(2)
+        self.modifier_status_label = QLabel()
+        self.modifier_status_label.setWordWrap(True)
+        self.modifier_status_label.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE}px; background: transparent;")
+        self.modifier_warning_label = QLabel()
+        self.modifier_warning_label.setWordWrap(True)
+        self.modifier_warning_label.setStyleSheet(f"color: {theme.WARNING}; font-size: {theme.SMALL_SIZE}px; background: transparent;")
+        self.modifier_preview_edit = QPlainTextEdit()
+        self.modifier_preview_edit.setReadOnly(True)
+        self.modifier_preview_edit.setFixedHeight(64)
+        self.modifier_preview_edit.setMinimumWidth(0)
+        self.modifier_preview_edit.setStyleSheet(f"""
+            QPlainTextEdit {{
+                background: {theme.APP_BG};
+                border: 1px solid {theme.BORDER};
+                border-radius: {theme.RADIUS_CONTROL}px;
+                color: {theme.TEXT_MUTED};
+                font-size: {theme.SMALL_SIZE}px;
+                padding: 3px 6px;
+            }}
+        """)
+        preview_box_layout.addWidget(self.modifier_status_label)
+        preview_box_layout.addWidget(self.modifier_warning_label)
+        preview_box_layout.addWidget(self.modifier_preview_edit)
+        self.modifier_preview_container.hide()
+        modifier_layout.addWidget(self.modifier_preview_container)
+
+        editor_layout.addWidget(modifier_panel)
         editor_layout.addLayout(copy_buttons_row)
         right_content_layout.addWidget(editor_panel)
+        right_content_layout.addWidget(_make_detail_divider())
 
-        # 仕様④: 元テキストは独立した面板にし、編集はその面板の右上に置く
         text_panel = QFrame()
         text_panel.setObjectName("detailTextPanel")
         text_panel.setMinimumWidth(0)
-        text_panel.setStyleSheet(theme.panel("detailTextPanel", theme.PANEL_SIDE))
+        text_panel.setStyleSheet("QFrame#detailTextPanel { background: transparent; border: none; }")
         text_layout = QVBoxLayout(text_panel)
-        text_layout.setContentsMargins(UI_CARD_PADDING_X, UI_CARD_PADDING_Y, UI_CARD_PADDING_X, UI_CARD_PADDING_Y)
-        text_layout.setSpacing(UI_SECTION_SPACING)
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(6)
         editor_header_row = QHBoxLayout()
         editor_header_row.setContentsMargins(0, 0, 0, 0)
         editor_header_row.setSpacing(theme.GAP_PAIR)
-        editor_header_row.addWidget(QLabel("元テキスト"))
+        raw_text_heading = QLabel("元テキスト")
+        raw_text_heading.setStyleSheet(theme.heading())
+        editor_header_row.addWidget(raw_text_heading)
         editor_header_row.addStretch(1)
         self.delete_tags_button = QPushButton("削除")
-        self.delete_tags_button.setStyleSheet(theme.danger_button(content_height=UI_BUTTON_HEIGHT))
+        self.delete_tags_button.setStyleSheet(theme.danger_button(content_height=26))
         self.delete_tags_button.setEnabled(False)
         self.delete_tags_button.clicked.connect(self._delete_selected_tags)
         self.delete_tags_button.hide()
         editor_header_row.addWidget(self.delete_tags_button)
         self.edit_button = QPushButton("編集")
-        self.edit_button.setStyleSheet(theme.button("secondary"))
+        self.edit_button.setStyleSheet(theme.button("secondary", content_height=26))
         self.edit_button.clicked.connect(self.toggle_edit_mode)
         editor_header_row.addWidget(self.edit_button)
         text_layout.addLayout(editor_header_row)
         self.editor = QTextEdit()
-        self.editor.setMinimumHeight(80)
+        self.editor.setMinimumHeight(88)
         self.editor.setMinimumWidth(0)
         self.editor.setReadOnly(True)
         self.editor.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -983,6 +1164,8 @@ class MainWindow(QMainWindow):
         self._apply_top_controls_compact_height()
         self._refresh_path_label()
         self._update_panel_toggle_buttons()
+        self._on_modifier_changed()
+        self._update_copy_buttons_state()
 
         # コンテキストメニューを日本語化
         _setup_japanese_context_menu(self.search_edit)
@@ -1003,6 +1186,8 @@ class MainWindow(QMainWindow):
         """)
         status_bar.setFixedHeight(theme.SPACE + theme.CHIP_HEIGHT)
         self.setStatusBar(status_bar)
+        # 一時メッセージ（保存しました等）が消えた直後に件数・LOST状態表示を自動復帰する
+        status_bar.messageChanged.connect(self._on_status_message_changed)
         # 参照デザインどおり、サムネイルサイズの操作は下部ステータスバー右に常設する
         status_bar.addPermanentWidget(self.size_group)
 
@@ -1039,8 +1224,12 @@ class MainWindow(QMainWindow):
         # Edit menu
         self.action_edit = add_action("編集モード", self.toggle_edit_mode, "Ctrl+E")
         self.action_copy_with_lora = add_action("LoRAありでコピー", lambda: self.copy_all_text(True), "Ctrl+C")
+        self.action_copy_with_lora.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+        self.card_view.addAction(self.action_copy_with_lora)
         self.action_copy_without_lora = add_action("LoRAなしでコピー", lambda: self.copy_all_text(False), "Ctrl+Shift+C")
         self.action_delete_card = add_action("カードを削除", self._delete_selected_cards, "Delete")
+        self.action_delete_card.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+        self.card_view.addAction(self.action_delete_card)
 
         # View menu
         self.action_zoom_in = add_action("サムネイルを大きく", lambda: self._step_thumbnail_size(THUMBNAIL_SIZE_STEP), "Ctrl+=")
@@ -1048,6 +1237,9 @@ class MainWindow(QMainWindow):
         self.action_toggle_left_panel = add_action("左パネルを表示/非表示", self.toggle_left_panel, "Ctrl+1")
         self.action_toggle_right_panel = add_action("右パネルを表示/非表示", self.toggle_right_panel, "Ctrl+2")
         self.action_toggle_folder_tree = add_action("フォルダツリーを表示/非表示", self._toggle_folder_tree_visibility, "Ctrl+3")
+        self.action_show_all_cards = add_action("すべてのカードを表示", None, "Ctrl+0")
+        self.action_show_all_cards.setCheckable(True)
+        self.action_show_all_cards.triggered.connect(lambda _checked=False: self._set_lost_view_mode("all"))
         self.action_hide_lost_cards = add_action("LOSTカードを非表示", None, "Ctrl+4")
         self.action_hide_lost_cards.setCheckable(True)
         self.action_hide_lost_cards.setChecked(bool(self.settings.hide_lost_cards))
@@ -1056,6 +1248,7 @@ class MainWindow(QMainWindow):
         self.action_show_lost_only.setCheckable(True)
         self.action_show_lost_only.setChecked(False)
         self.action_show_lost_only.triggered.connect(self._toggle_show_lost_only)
+        self._sync_lost_view_controls()
         self.action_replace_lost_lora = add_action("LOST参照LoRA名を置換...", self._replace_lost_lora_name)
 
         # Sort actions (used in Sort menu with QActionGroup)
@@ -1093,7 +1286,7 @@ class MainWindow(QMainWindow):
         self._update_sort_checkmarks()
 
         # Tools menu
-        self.action_thumbnail_generate = add_action("サムネイルを生成", self.generate_thumbnail_for_current, "Ctrl+G")
+        self.action_thumbnail_generate = add_action("サムネイルを生成", self.open_thumbnail_generation_dialog, "Ctrl+G")
         self.action_thumbnail_assign = add_action("サムネイルに画像を指定...", self.assign_thumbnail_from_current)
         self.action_thumbnail_add = add_action("サムネイルに画像を追加...", self.add_thumbnail_from_current)
         self.action_thumbnail_delete = add_action("表示中のサムネイルを削除...", self.delete_current_thumbnail)
@@ -1135,6 +1328,7 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.action_toggle_right_panel)
         view_menu.addAction(self.action_toggle_folder_tree)
         view_menu.addSeparator()
+        view_menu.addAction(self.action_show_all_cards)
         view_menu.addAction(self.action_hide_lost_cards)
         view_menu.addAction(self.action_show_lost_only)
         view_menu.addAction(self.action_replace_lost_lora)
@@ -1207,8 +1401,10 @@ class MainWindow(QMainWindow):
         Ctrl+- - サムネイルを小さく<br>
         Ctrl+1 - 左パネルを表示/非表示<br>
         Ctrl+2 - 右パネルを表示/非表示<br>
-        Ctrl+3 - フォルダツリーを表示/非表示<br><br>
-        Ctrl+4 - LOSTカードを非表示<br><br>
+        Ctrl+3 - フォルダツリーを表示/非表示<br>
+        Ctrl+0 - すべてのカードを表示<br>
+        Ctrl+4 - LOSTカードを非表示<br>
+        Ctrl+5 - LOSTカードだけを表示<br><br>
         <b>ツール</b><br>
         Ctrl+G - サムネイルを生成<br>
         Ctrl+R - ランダム生成<br><br>
@@ -1222,7 +1418,43 @@ class MainWindow(QMainWindow):
         self._show_info("キーボードショートカット", shortcuts)
 
     def _toggle_folder_tree_visibility(self) -> None:
-        self.folder_tree.setVisible(not self.folder_tree.isVisible())
+        self._switch_to_folder_tab()
+
+    def _current_lost_view_mode(self) -> str:
+        if getattr(self, "_show_lost_only", False):
+            return "only"
+        if getattr(self.settings, "hide_lost_cards", False):
+            return "hide"
+        return "all"
+
+    def _sync_lost_view_controls(self) -> None:
+        """メニュー3項目（すべて / 非表示 / のみ）のチェック状態を同期する。"""
+        mode = self._current_lost_view_mode()
+        for attr, target in (
+            ("action_show_all_cards", "all"),
+            ("action_hide_lost_cards", "hide"),
+            ("action_show_lost_only", "only"),
+        ):
+            action = getattr(self, attr, None)
+            if action is not None:
+                with QSignalBlocker(action):
+                    action.setChecked(mode == target)
+
+    def _set_lost_view_mode(self, mode: str) -> None:
+        if mode == "hide":
+            self._toggle_hide_lost_cards(True)
+        elif mode == "only":
+            self._toggle_show_lost_only(True)
+        else:
+            was_hide = bool(self.settings.hide_lost_cards)
+            was_only = bool(getattr(self, "_show_lost_only", False))
+            self.settings.hide_lost_cards = False
+            self._show_lost_only = False
+            self._sync_lost_view_controls()
+            if was_hide or was_only:
+                self._refresh_folder_counts_in_place()
+                self.schedule_apply_filters()
+                self.show_toast(i18n.tr("すべてのカードを表示します"))
 
     def _entry_is_lost(self, entry: WildcardEntry) -> bool:
         """C3: カードがLOST参照を持つか（表示フィルタ共通の述語）。"""
@@ -1230,19 +1462,17 @@ class MainWindow(QMainWindow):
 
     def _toggle_show_lost_only(self, checked: bool) -> None:
         if checked and self.current_entry is not None and not self._confirm_discard_or_save_if_needed():
-            with QSignalBlocker(self.action_show_lost_only):
-                self.action_show_lost_only.setChecked(False)
+            self._sync_lost_view_controls()
             return
         self._show_lost_only = bool(checked)
         if checked and self.settings.hide_lost_cards:
             # C3: 非表示と排他。設定側もOFFへ戻す（次回起動時の食い違いを防ぐ）
             self.settings.hide_lost_cards = False
-            with QSignalBlocker(self.action_hide_lost_cards):
-                self.action_hide_lost_cards.setChecked(False)
+        self._sync_lost_view_controls()
         self._refresh_folder_counts_in_place()
         self.schedule_apply_filters()
         if checked:
-            if self._lora_base_scan_running:
+            if getattr(self, "_lora_lost_scan_running", False):
                 self.show_toast("LOSTカードだけを表示します（件数未確定）")
             else:
                 count = sum(self._entry_is_lost(entry) for entry in self.entries)
@@ -1397,19 +1627,17 @@ class MainWindow(QMainWindow):
 
     def _toggle_hide_lost_cards(self, checked: bool) -> None:
         if checked and self.current_entry is not None and not self._confirm_discard_or_save_if_needed():
-            with QSignalBlocker(self.action_hide_lost_cards):
-                self.action_hide_lost_cards.setChecked(False)
+            self._sync_lost_view_controls()
             return
         if checked and getattr(self, "_show_lost_only", False):
             # C3: LOSTだけ表示とは排他
             self._show_lost_only = False
-            with QSignalBlocker(self.action_show_lost_only):
-                self.action_show_lost_only.setChecked(False)
         self.settings.hide_lost_cards = bool(checked)
+        self._sync_lost_view_controls()
         self._refresh_folder_counts_in_place()
         self.schedule_apply_filters()
         if checked:
-            if self._lora_base_scan_running:
+            if getattr(self, "_lora_lost_scan_running", False):
                 self.show_toast(i18n.tr("LOSTカードの非表示を有効にしました（件数未確定）"))
             else:
                 count = sum(bool(entry_lost_loras(e.lora_names, self._lost_lora_names)) for e in self.entries)
@@ -1541,15 +1769,11 @@ class MainWindow(QMainWindow):
         button_widgets = [
             self.copy_all_with_lora_button,
             self.copy_all_without_lora_button,
-            self.edit_button,
         ]
         for widget in button_widgets:
             # app_style の既定ボタンは content 34px + border 2px = 外側36px。
             # styleSheet の max-height が setFixedHeight より優先されるので同じ値に揃える。
             widget.setFixedHeight(theme.BUTTON_HEIGHT)
-
-        self.path_label.setMinimumHeight(height)
-        self.path_label.setMaximumHeight(height)
 
     def _apply_top_controls_compact_height(self) -> None:
         # サムネイルサイズ操作はステータスバー側へ移したのでここでは固定しない
@@ -1563,7 +1787,12 @@ class MainWindow(QMainWindow):
             self.settings_button,
         ):
             widget.setFixedHeight(TOOLBAR_BUTTON_SIZE)
-        self.top_controls.setFixedHeight(TOOLBAR_HEIGHT)
+        self.top_controls.setFixedHeight(TOOLBAR_HEIGHT + 4)
+
+    def _on_status_message_changed(self, message: str) -> None:
+        """一時メッセージがタイムアウトして消えた後、件数・LOST状態表示を自動復帰させる。"""
+        if not message and self.entries:
+            self._set_result_count_label(len(self.filtered_entries))
 
     def _set_result_count_label(self, count: int) -> None:
         if self.current_folder_prefix == "__favorites__":
@@ -1573,7 +1802,6 @@ class MainWindow(QMainWindow):
         else:
             folder_info = self.current_folder_prefix or "すべて"
         thumb_count = sum(1 for e in self.filtered_entries if e.has_thumbnail)
-        selected = len(self.card_view.selectionModel().selectedIndexes()) if self.card_view.selectionModel() else 0
         selected_unique = len(set(
             self.list_model.entry_at(idx).abs_path
             for idx in self.card_view.selectionModel().selectedIndexes()
@@ -1582,7 +1810,7 @@ class MainWindow(QMainWindow):
         selection_str = f" | 選択: {selected_unique}" if selected_unique > 0 else ""
         lost_hidden_str = ""
         if self.settings.hide_lost_cards:
-            if self._lora_base_scan_running:
+            if getattr(self, "_lora_lost_scan_running", False):
                 lost_hidden_str = " | LOST非表示:走査中"
             else:
                 lost_hidden = sum(
@@ -1602,12 +1830,25 @@ class MainWindow(QMainWindow):
         self._set_result_count_label(len(self.filtered_entries))
 
     def _refresh_path_label(self) -> None:
-        # L9 修正: _path_label_text は _build_ui で確実に初期化されるため、
-        # 防衛的な getattr は不要。直接属性アクセスに変更。
-        raw_text = self._path_label_text or "ファイル未選択"
-        available_width = max(80, self.path_label.width() - 12)
+        if self.current_entry is None:
+            self.detail_title_label.setText("カード未選択")
+            self.detail_title_label.setToolTip("")
+            self.path_label.setText("")
+            self.path_label.setToolTip("")
+            self.path_label.hide()
+            return
+        self.path_label.show()
+        raw_text = self._path_label_text or self.current_entry.rel_path
+        available_width = max(80, self.path_label.width() - 4)
         text = self.path_label.fontMetrics().elidedText(raw_text, Qt.ElideMiddle, available_width)
         self.path_label.setText(text)
+        self.path_label.setToolTip(raw_text)
+        title_raw = self.current_entry.stem
+        title_width = max(80, self.detail_title_label.width() - 4)
+        self.detail_title_label.setText(
+            self.detail_title_label.fontMetrics().elidedText(title_raw, Qt.ElideRight, title_width)
+        )
+        self.detail_title_label.setToolTip(title_raw)
 
     def _update_view_sizes(self) -> None:
         width = max(80, self.settings.thumbnail_size)
@@ -1638,6 +1879,7 @@ class MainWindow(QMainWindow):
             self._preview_cache_pixmap = None
             self.thumbnail_label.setPixmap(QPixmap())
             self.thumbnail_label.setText("サムネイルなし")
+            self.thumbnail_label.setToolTip("")
             return
         if self.thumbnail_loading_message:
             return
@@ -1659,6 +1901,7 @@ class MainWindow(QMainWindow):
                 return
         self.thumbnail_label.setPixmap(QPixmap())
         self.thumbnail_label.setText("サムネイルなし")
+        self.thumbnail_label.setToolTip("")
 
     def _queue_preview_load(self, abs_path: str, thumbnail_path: str, width: int, height: int, token: int) -> None:
         if not thumbnail_path or not Path(thumbnail_path).exists():
@@ -1684,6 +1927,33 @@ class MainWindow(QMainWindow):
         self._preview_cache_pixmap = pixmap
         self.thumbnail_label.setPixmap(pixmap)
         self.thumbnail_label.setText("")
+        self.thumbnail_label.setToolTip("クリックして拡大表示")
+
+    def _open_thumbnail_zoom(self) -> None:
+        if self.current_entry is None or self.thumbnail_loading_message:
+            return
+        shown = self.list_model.display_path_for(self.current_entry)
+        gallery = self.list_model.gallery_paths(self.current_entry)
+        paths = [p for p in gallery if p and Path(p).exists()]
+        if not paths and shown and Path(shown).exists():
+            paths = [shown]
+        if not paths:
+            return
+        start_index = 0
+        if shown:
+            for idx, candidate in enumerate(paths):
+                if thumbnail_paths_equal(candidate, shown):
+                    start_index = idx
+                    break
+        from .widgets import ThumbnailZoomDialog
+        dlg = ThumbnailZoomDialog(
+            paths,
+            current_index=start_index,
+            title=self.current_entry.stem,
+            parent=self,
+        )
+        QTimer.singleShot(0, lambda: self._center_window(dlg))
+        dlg.exec()
 
     @Slot(str, str, int, int, int)
     def _on_preview_failed(self, abs_path: str, thumbnail_path: str, width: int, height: int, token: int) -> None:
@@ -1693,6 +1963,7 @@ class MainWindow(QMainWindow):
             return
         self.thumbnail_label.setPixmap(QPixmap())
         self.thumbnail_label.setText("サムネイルなし")
+        self.thumbnail_label.setToolTip("")
 
     def _update_top_controls_layout(self) -> None:
         pass
@@ -1899,6 +2170,7 @@ class MainWindow(QMainWindow):
         try:
             self.settings = dialog.build_settings(self.settings)
             self.settings_store.save(self.settings)
+            self.ui_state_store.save(self.settings)
             # 表示言語の変更は再起動なしで即時反映する
             applied_language = i18n.set_language(self.settings.ui_language)
             self.settings.ui_language = applied_language
@@ -1928,9 +2200,16 @@ class MainWindow(QMainWindow):
                 except Exception:
                     preset_prompt_text = ""
 
-        dialog = RandomGenerationDialog(self.settings, self.repo, self.api, self,
-                                        preset_prompt_text=preset_prompt_text,
-                                        lora_weight_names=weight_names)
+        dialog = RandomGenerationDialog(
+            self.settings,
+            self.repo,
+            self.api,
+            self,
+            preset_prompt_text=preset_prompt_text,
+            lora_weight_names=weight_names,
+            before_generation=self._ensure_generation_service_ready,
+            after_generation=lambda: self._generation_service.finish_generation(self.settings),
+        )
         QTimer.singleShot(0, lambda: self._center_window(dialog))
         dialog.exec()
         try:
@@ -1967,14 +2246,14 @@ class MainWindow(QMainWindow):
             return
 
         self._pending_dialog_json_path = json_path
-        haystack = self._build_lora_reference_haystack()
+        known_keys = self._build_known_lora_keys()
 
         self._unmade_scan_progress = self._create_progress_dialog(
             "未作成LoRA検索", "未作成のLoRAを検索中...", can_cancel=False
         )
 
         self.unmade_scan_thread = QThread(self)
-        self.unmade_scan_worker = UnmadeWildcardScanWorker(self.settings.lora_root, haystack)
+        self.unmade_scan_worker = UnmadeWildcardScanWorker(self.settings.lora_root, known_keys)
         self.unmade_scan_worker.moveToThread(self.unmade_scan_thread)
         self.unmade_scan_thread.started.connect(self.unmade_scan_worker.run)
         self.unmade_scan_worker.finished.connect(self._on_unmade_scan_finished)
@@ -2035,7 +2314,11 @@ class MainWindow(QMainWindow):
         # 代わりに、ダイアログ自身が accept()/reject() の時点（まだ生きている間）
         # にスナップショットしておいた custom_tabs_result（プレーンなlist属性）を読む。
         self.settings.new_wildcard_custom_tabs = dialog.custom_tabs_result
-        self.settings_store.save(self.settings)
+        try:
+            self.settings_store.save(self.settings)
+        except Exception as exc:
+            log.warning("カスタムタブ設定の保存に失敗しました: %s", exc)
+            self.statusBar().showMessage(f"設定の保存に失敗しました: {exc}", 6000)
         if not dialog.created_entries:
             return
         for entry in dialog.created_entries:
@@ -2044,6 +2327,19 @@ class MainWindow(QMainWindow):
         self._rebuild_entry_indexes()
         self.apply_filters()
         self.statusBar().showMessage(f"{len(dialog.created_entries)} 件のワイルドカードを作成しました", 4000)
+
+    def _build_known_lora_keys(self) -> set[str]:
+        """既存ワイルドカードから正規化 LoRA キーおよびカード stem 集合を構築する。"""
+        keys: set[str] = set()
+        for entry in self.entries:
+            stem_key = lora_name_key(entry.stem)
+            if stem_key:
+                keys.add(stem_key)
+            for name in entry.lora_names or []:
+                lora_key = lora_name_key(name)
+                if lora_key:
+                    keys.add(lora_key)
+        return keys
 
     def _build_lora_reference_haystack(self) -> str:
         """全エントリのsearch_textを結合した小文字検索ブロブを構築する（LoRA重複チェック用）。
@@ -2109,6 +2405,8 @@ class MainWindow(QMainWindow):
             self.filtered_entries = []
             self.entry_by_path = {entry.abs_path: entry for entry in self.entries}
             self.search_cache = {entry.abs_path: entry.search_text for entry in self.entries}
+            # 再読込時は本文キャッシュを破棄し、外部編集されたプロンプトが古いまま残らないようにする
+            self._content_load_cache.clear()
 
             self._rebuild_folder_maps()
             self._rebuild_folder_tree()
@@ -2116,6 +2414,13 @@ class MainWindow(QMainWindow):
             self.current_folder_prefix = current_item.data(0, Qt.UserRole) if current_item else ""
             self._refresh_lora_base_model_map()
             self.apply_filters()
+            # 現在選択中カードが同じ行番号のまま残っていると currentChanged が発火しないため、
+            # 編集中でなければ最新エントリへ差し替えて右パネル（プロンプト・タグ・LoRA・サムネ）を再表示する
+            if self.current_entry is not None and not self.is_edit_mode:
+                refreshed_current = self.entry_by_path.get(self.current_entry.abs_path)
+                if refreshed_current is not None:
+                    self.current_entry = refreshed_current
+                    self._show_entry(refreshed_current)
             # 【F5修正】再スキャン後に全サムネイルキャッシュをクリアして
             # 強制再描画。サムネイルファイルが同じパスに上書き保存された場合、
             # set_entries の fields_changed チェックでは検出できないため。
@@ -2127,11 +2432,16 @@ class MainWindow(QMainWindow):
             count = len(self.entries)
             if count == 0:
                 # DBが空 = 一度もスキャンされていない。自動でスキャンを開始する。
+                self._startup_rescan_scheduled = True
                 self.statusBar().showMessage("ライブラリが空です。初回スキャンを開始します...", 0)
                 QTimer.singleShot(200, lambda: self.rescan_library(initial=True))
             else:
                 self.statusBar().showMessage(f"キャッシュ {count} 件を読み込みました。", 6000)
-                if not self._startup_integrity_checked:
+                if not self._startup_rescan_scheduled:
+                    # 再起動時に前回終了中・外部追加された差分だけを裏で自動スキャンする
+                    self._startup_rescan_scheduled = True
+                    self._startup_rescan_timer.start(300)
+                elif not self._startup_integrity_checked:
                     QTimer.singleShot(0, self._run_startup_integrity_check)
         except Exception as exc:
             self._show_error("キャッシュ再構築エラー", str(exc))
@@ -2267,11 +2577,31 @@ class MainWindow(QMainWindow):
         if stats.get("cancelled"):
             self.statusBar().showMessage("再読込をキャンセルしました", 4000)
             return
+        updated = stats.get("updated", 0)
+        deleted = stats.get("deleted", 0)
+        if self._rescan_automatic:
+            if updated == 0 and deleted == 0:
+                if not self._startup_integrity_checked:
+                    QTimer.singleShot(0, self._run_startup_integrity_check)
+                else:
+                    self._set_result_count_label(len(self.filtered_entries))
+                return
+            self.statusBar().showMessage(
+                f"自動再読込完了: 更新{updated}件 / 削除{deleted}件",
+                6000,
+            )
+            QTimer.singleShot(0, self.load_cached_entries)
+            return
         self.statusBar().showMessage(
-            f"再読込完了: スキャン{stats['scanned']}件 / 更新{stats['updated']}件 / 削除{stats['deleted']}件",
+            f"再読込完了: スキャン{stats['scanned']}件 / 更新{updated}件 / 削除{deleted}件",
             6000,
         )
-        if stats.get('updated', 0) == 0 and stats.get('deleted', 0) == 0:
+        if updated == 0 and deleted == 0:
+            # 手動 F5 では DB 差分ゼロでも本文キャッシュ・選択中プロンプト・サムネイル表示を強制再読込する
+            self._content_load_cache.clear()
+            self.list_model.force_reload_all()
+            if self.current_entry is not None and not self.is_edit_mode:
+                self._show_entry(self.current_entry)
             if not self._startup_integrity_checked and stats.get("scanned", 0) == 0:
                 QTimer.singleShot(0, self._run_startup_integrity_check)
             return
@@ -2770,31 +3100,96 @@ class MainWindow(QMainWindow):
                 if not self._lora_name_present(lora_name_key(name), index)]
 
     @staticmethod
-    def _scan_lora_weight_headers(weights: dict[str, Path]) -> dict[str, tuple[Path, dict[str, str]]]:
+    def _load_lora_header_cache(cache_path: Path | None) -> dict[str, dict[str, object]]:
+        if cache_path is None or not cache_path.exists():
+            return {}
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("version") == 1 and isinstance(data.get("files"), dict):
+                return data["files"]
+        except Exception:
+            log.debug("Failed to load lora header cache: %s", cache_path, exc_info=True)
+        return {}
+
+    @staticmethod
+    def _save_lora_header_cache(cache_path: Path | None, files_cache: dict[str, dict[str, object]]) -> None:
+        if cache_path is None:
+            return
+        try:
+            payload = json.dumps({"version": 1, "files": files_cache}, ensure_ascii=False)
+            atomic_write_text(cache_path, payload)
+        except Exception:
+            log.debug("Failed to save lora header cache: %s", cache_path, exc_info=True)
+
+    @classmethod
+    def _scan_lora_weight_headers(
+        cls,
+        weights: dict[str, Path],
+        cache_path: Path | None = None,
+        cancel_event: Event | None = None,
+    ) -> dict[str, tuple[Path, dict[str, str]]]:
         """重みファイルのヘッダーからBaseModel判定に使う値だけを抽出する。
 
-        返り値は `{lora名.lower(): (パス, {キー: 値})}`。値はすべて小文字化する。
-        ヘッダーが異常に大きい・読めないファイルは値なしで登録する
-        （重みが存在するという事実自体が次の判定に効くため）。
+        (mtime_ns, size) をキーにローカルキャッシュを再利用し、2回目以降の起動で
+        数千ファイルの safetensors を毎回開き直す 60 秒待ちを解消する。
         """
+        cached_files = cls._load_lora_header_cache(cache_path)
+        next_cache: dict[str, dict[str, object]] = {}
+        dirty = False
         found: dict[str, tuple[Path, dict[str, str]]] = {}
         for key, path in weights.items():
+            if cancel_event is not None and cancel_event.is_set():
+                return found
+            norm = os.path.normcase(str(path))
+            stat_sig: tuple[int, int] | None = None
+            try:
+                st = path.stat()
+                stat_sig = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                stat_sig = None
+
+            if stat_sig is not None:
+                entry = cached_files.get(norm)
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("mtime_ns") == stat_sig[0]
+                    and entry.get("size") == stat_sig[1]
+                    and isinstance(entry.get("fields"), dict)
+                ):
+                    cached_fields = {
+                        str(k): str(v) for k, v in entry["fields"].items()
+                    }
+                    found[key] = (path, cached_fields)
+                    next_cache[norm] = entry
+                    continue
+
             fields: dict[str, str] = {}
+            dirty = True
+            read_ok = False
             try:
                 with path.open("rb") as handle:
                     (size,) = struct.unpack("<Q", handle.read(8))
                     if size > LORA_HEADER_MAX_BYTES:
                         found[key] = (path, fields)
-                        continue
-                    blob = handle.read(size)
+                    else:
+                        blob = handle.read(size)
+                        for name, pattern in LORA_HEADER_PATTERNS.items():
+                            match = pattern.search(blob)
+                            if match:
+                                fields[name] = match.group(1).decode("utf-8", "replace").strip().lower()
+                        found[key] = (path, fields)
+                    read_ok = True
             except Exception:
                 found[key] = (path, fields)
-                continue
-            for name, pattern in LORA_HEADER_PATTERNS.items():
-                match = pattern.search(blob)
-                if match:
-                    fields[name] = match.group(1).decode("utf-8", "replace").strip().lower()
-            found[key] = (path, fields)
+            if read_ok and stat_sig is not None:
+                next_cache[norm] = {
+                    "mtime_ns": stat_sig[0],
+                    "size": stat_sig[1],
+                    "fields": fields,
+                }
+
+        if cache_path is not None and (dirty or len(next_cache) != len(cached_files)):
+            cls._save_lora_header_cache(cache_path, next_cache)
         return found
 
     @staticmethod
@@ -2835,14 +3230,13 @@ class MainWindow(QMainWindow):
     def _refresh_lora_base_model_map(self) -> None:
         """ベースモデルスキャンをスレッドプールで開始する（メインスレッドを塞がない）。
 
-        全LoRAフォルダの歩行＋全safetensorsヘッダー解析で実測1.5s以上かかるため、
-        起動時にメインスレッドで実行するとWindowsの「応答なし」になる。入力
-        （roots / referenced）だけメインスレッドで取り、結果は
-        `lora_base_scan_done` シグナル経由で `_apply_lora_base_model_result`
-        に反映する。実行中は `_lora_base_scan_running` で多重起動を防ぐ。
+        LOST 判定だけはファイル名走査直後（0.1〜0.2 秒）に `lora_lost_scan_done` で
+        即座に先行反映し、数十秒かかる safetensors ヘッダー解析を待たせない。
         """
         if self._lora_base_scan_running:
+            self._lora_base_scan_pending = True
             return
+        self._lora_base_scan_pending = False
         roots = self._lora_search_roots()
         referenced: set[str] = set()
         for entry in self.entries:
@@ -2851,48 +3245,79 @@ class MainWindow(QMainWindow):
                 if key:
                     referenced.add(key)
         self._lora_base_scan_running = True
+        self._lora_lost_scan_running = True
+        cancel_event = Event()
+        self._lora_base_scan_cancel = cancel_event
+        cache_path = getattr(self, "_lora_header_cache_file", None)
+
+        def lost_ready(lost: set[str]) -> None:
+            if not cancel_event.is_set():
+                self.lora_lost_scan_done.emit(set(lost))
 
         def progress(partial: dict[str, str]) -> None:
-            # 途中結果を先に反映してバッジを早く出す（完了時に全体で置き換える）
-            self.lora_base_scan_progress.emit(dict(partial))
+            if not cancel_event.is_set():
+                self.lora_base_scan_progress.emit(dict(partial))
 
         def work() -> None:
             try:
-                result = MainWindow._scan_lora_base_model_snapshot(roots, referenced, progress)
+                result = MainWindow._scan_lora_base_model_snapshot(
+                    roots, referenced, progress, lost_ready=lost_ready, cache_path=cache_path,
+                    cancel_event=cancel_event,
+                )
             except Exception:
                 log.exception("LoRAベースモデルスキャン失敗")
                 result = None
-            self.lora_base_scan_done.emit(result)
+            if not cancel_event.is_set():
+                self.lora_base_scan_done.emit(result)
 
         QThreadPool.globalInstance().start(work)
 
+    def _apply_lora_lost_ready(self, lost: object) -> None:
+        """名前走査直後に確定した LOST 集合を UI へ最速反映する（メインスレッド）。"""
+        self._lora_lost_scan_running = False
+        if not isinstance(lost, set):
+            return
+        changed = lost != self._lost_lora_names
+        self._lost_lora_names.clear()
+        self._lost_lora_names.update(lost)
+        if changed or self.settings.hide_lost_cards or getattr(self, "_show_lost_only", False):
+            self._refresh_folder_counts_in_place()
+            self.card_view.viewport().update()
+            self.apply_filters()
+        else:
+            self._set_result_count_label(len(self.filtered_entries))
+
     def _apply_lora_base_model_progress(self, partial: object) -> None:
-        """スキャン途中の部分結果をバッジ描画へ先行反映する（メインスレッド）。"""
+        """スキャン途中の部分結果をバッジ描画・BaseModelフィルタへ先行反映する（メインスレッド）。"""
         if not isinstance(partial, dict) or not partial:
             return
         self._lora_base_model_map.update(partial)
+        self._repopulate_model_filter_combo()
         self.card_view.viewport().update()
 
     def _apply_lora_base_model_result(self, result: object) -> None:
         """ワーカースレッドの走査結果をメインスレッドでUIへ反映する。"""
         self._lora_base_scan_running = False
+        self._lora_lost_scan_running = False
         if not isinstance(result, tuple):
+            self._set_result_count_label(len(self.filtered_entries))
             return
         mapping, lost = result
         log.info("LoRAベースモデル走査完了 map=%d lost=%d", len(mapping), len(lost))
         # list_model と同じオブジェクトを共有し続けるため中身その入れ替えにする
-        # （`_refresh_lora_weight_index` と同じ理由）
         self._lora_base_model_map.clear()
         self._lora_base_model_map.update(mapping)
-        # 非同期走査中にカードが編集・追加される可能性があるため、開始時の
-        # referenced 集合から作られた lost は採用せず、現在のカード一覧で再計算する。
+        # 非同期走査中にカードが編集・追加される可能性があるため、現在のカード一覧で
+        # 重み索引と突き合わせて最終同期する。
         self._refresh_lora_weight_index()
-        lost_changed = False
         self._repopulate_model_filter_combo()
+        self._refresh_folder_counts_in_place()
         self.card_view.viewport().update()
-        if lost_changed:
-            self._refresh_folder_counts_in_place()
         self.schedule_apply_filters()
+        self._set_result_count_label(len(self.filtered_entries))
+        if getattr(self, "_lora_base_scan_pending", False):
+            self._lora_base_scan_pending = False
+            QTimer.singleShot(0, self._refresh_lora_base_model_map)
 
     @classmethod
     def _scan_lora_base_model_snapshot(
@@ -2900,6 +3325,10 @@ class MainWindow(QMainWindow):
         roots: "list[Path]",
         referenced: "set[str]",
         progress=None,
+        *,
+        lost_ready=None,
+        cache_path: "Path | None" = None,
+        cancel_event: "Event | None" = None,
     ) -> "tuple[dict[str, str], set[str]]":
         """{lora名.lower(): BaseModel} と LOST 集合を作る（ワーカースレッド実行）。
 
@@ -2909,20 +3338,16 @@ class MainWindow(QMainWindow):
         ③ベースチェックポイントのハッシュ registry（`_build_base_hash_registry`）
         ④safetensorsヘッダー自身（architecture / ss_base_model_version / 学習時ベース名）
         ⑤LoRA名自身のトークン（illustrious / anima / il系）
-        ③は全重みを1回スキャンして作るが、確定済みLoRAの投票が9割以上一つに固まる
-        ハッシュだけ使うので推測ではなく実測根拠になる。④⑤はワイルドカードから
-        参照されている名前にだけ適用する。失敗ファイルは無視する。
-
-        同じ歩行で「参照されているのに重みファイルが存在しないLoRA名」も求め、
-        カードの LOST 表示（減光＋ピル）に使う。sidecarだけ残っている場合も
-        Neo/Forge は読み込めないので LOST 側に入る。
-
-        Qtオブジェクトには触れず、ディスクI/Oと純データだけを行うので
-        ワーカースレッドから呼んで安全。
+        LOST 判定は冒頭のファイル名走査直後に確定するため、`lost_ready` で最速通知する。
         """
         mapping: dict[str, str] = {}
         # 未設定・不存在の探索先は判定不能。参照名をすべてLOSTにしない。
         if not any(root.is_dir() for root in roots):
+            if lost_ready is not None:
+                try:
+                    lost_ready(set())
+                except Exception:
+                    pass
             return mapping, set()
 
         def record(name: str, base_model: str, *, overwrite: bool) -> None:
@@ -2937,6 +3362,13 @@ class MainWindow(QMainWindow):
             mapping[key] = base_model
 
         weight_index, cm_infos, civitai_infos = cls._walk_lora_files(roots)
+        # 名前走査だけで LOST 集合が確定するため、重いヘッダー解析の前に即座に反映させる
+        lost = cls._compute_lost_lora_names(referenced, weight_index) if weight_index else set()
+        if lost_ready is not None:
+            try:
+                lost_ready(lost)
+            except Exception:
+                pass
         for cm_info in cm_infos:
             try:
                 stem = cm_info.stem  # "{name}.cm-info"
@@ -2956,12 +3388,20 @@ class MainWindow(QMainWindow):
                 continue
         if progress is not None:
             # sidecar（cm-info / civitai.info）だけで決まる分を先に反映する。
-            # ここが主要な根拠で、ヘッダー走査（数十秒）を待たずにバッジが出せる。
             try:
                 progress(mapping)
             except Exception:
                 pass
-        headers = cls._scan_lora_weight_headers(weight_index)
+        if cancel_event is not None and cancel_event.is_set():
+            return mapping, lost
+        if cancel_event is not None:
+            headers = cls._scan_lora_weight_headers(
+                weight_index, cache_path=cache_path, cancel_event=cancel_event
+            )
+        else:
+            headers = cls._scan_lora_weight_headers(weight_index, cache_path=cache_path)
+        if cancel_event is not None and cancel_event.is_set():
+            return mapping, lost
         if headers:
             try:
                 registry = cls._build_base_hash_registry(headers, mapping)
@@ -2973,7 +3413,6 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         if progress is not None:
-            # ヘッダー走査が終わった時点の結果を先に反映（バッジの初回表示を早める）
             try:
                 progress(mapping)
             except Exception:
@@ -2986,18 +3425,13 @@ class MainWindow(QMainWindow):
                 target = weight_index.get(key)
                 guessed = ""
                 if target is not None:
-                    # テンソルキーの指紋まで見る重い判定は参照済み名前だけに行う
                     guessed = cls._classify_safetensor_header(target)
                 if not guessed:
-                    # 重みファイルが消えているLoRAは名前の手がかりが唯一の根拠になる
                     guessed = cls._base_model_from_name(key)
                 if guessed:
                     mapping[key] = guessed
         except Exception:
             pass
-        # 重みファイルが1個も無い名前 = LoRA削除後に放置された参照
-        # F-09: 索引が空なら判定不能としてLOSTにしない
-        lost = cls._compute_lost_lora_names(referenced, weight_index) if weight_index else set()
         return mapping, lost
 
     def _repopulate_model_filter_combo(self) -> None:
@@ -3031,17 +3465,33 @@ class MainWindow(QMainWindow):
         return models
 
     def _populate_lora_cloud(self) -> None:
-        self.lora_cloud.clear()
-        all_lora: dict[str, int] = {}
-        for entry in self.entries:
-            for name in entry.lora_names:
-                all_lora[name] = all_lora.get(name, 0) + 1
-        for name, count in sorted(all_lora.items(), key=lambda x: -x[1]):
-            item = QListWidgetItem(f"{name} ({count})")
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Unchecked)
-            item.setData(Qt.UserRole, name)
-            self.lora_cloud.addItem(item)
+        previously_checked = {
+            str(item.data(Qt.UserRole) or "")
+            for i in range(self.lora_cloud.count())
+            if (item := self.lora_cloud.item(i)) is not None and item.checkState() == Qt.Checked
+        }
+        self.lora_cloud.blockSignals(True)
+        try:
+            self.lora_cloud.clear()
+            all_lora: dict[str, int] = {}
+            for entry in self.entries:
+                for name in entry.lora_names:
+                    all_lora[name] = all_lora.get(name, 0) + 1
+            any_checked = False
+            for name, count in sorted(all_lora.items(), key=lambda x: -x[1]):
+                label = f"{name} ({count})"
+                item = QListWidgetItem(label)
+                item.setToolTip(label)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                checked = name in previously_checked
+                item.setCheckState(Qt.Checked if checked else Qt.Unchecked)
+                if checked:
+                    any_checked = True
+                item.setData(Qt.UserRole, name)
+                self.lora_cloud.addItem(item)
+            self.lora_deselect_all.setEnabled(any_checked)
+        finally:
+            self.lora_cloud.blockSignals(False)
         self._filter_lora_cloud(self.lora_filter_search.text())
 
     def _filter_lora_cloud(self, text: str) -> None:
@@ -3051,12 +3501,12 @@ class MainWindow(QMainWindow):
             name = str(item.data(Qt.UserRole) or "")
             item.setHidden(bool(query) and query not in name.casefold())
 
-    def _on_lora_deselect_all(self, checked: bool) -> None:
-        state = Qt.Checked if not checked else Qt.Unchecked
+    def _on_lora_deselect_all(self, checked: bool = True) -> None:
         self.lora_cloud.blockSignals(True)
         for i in range(self.lora_cloud.count()):
-            self.lora_cloud.item(i).setCheckState(state)
+            self.lora_cloud.item(i).setCheckState(Qt.Unchecked)
         self.lora_cloud.blockSignals(False)
+        self.lora_deselect_all.setEnabled(False)
         self.schedule_apply_filters()
 
     def _on_lora_item_changed(self, item: QListWidgetItem) -> None:
@@ -3064,9 +3514,7 @@ class MainWindow(QMainWindow):
             self.lora_cloud.item(i).checkState() == Qt.Checked
             for i in range(self.lora_cloud.count())
         )
-        self.lora_deselect_all.blockSignals(True)
-        self.lora_deselect_all.setChecked(not any_checked)
-        self.lora_deselect_all.blockSignals(False)
+        self.lora_deselect_all.setEnabled(any_checked)
         self.schedule_apply_filters()
 
     def _show_lora_cloud_context_menu(self, pos) -> None:
@@ -3284,7 +3732,6 @@ class MainWindow(QMainWindow):
 
         old_abs = _abs(library_root, old_key)
         new_abs = _abs(library_root, new_key)
-        new_thumb_root_abs = _abs(thumbnail_root, new_key)
         old_rel_prefix = old_key + "/" if old_key else ""
 
         # お気に入り(abs_path)のプレフィックスを書き換える
@@ -3301,19 +3748,47 @@ class MainWindow(QMainWindow):
             self.favorite_paths.update(rewritten_favs)
             self._save_favorites()
 
+        # 本文キャッシュのキーも追随させる
+        if hasattr(self, "_content_load_cache"):
+            updated_cache: OrderedDict[str, str] = OrderedDict()
+            for cached_abs, cached_text in self._content_load_cache.items():
+                if cached_abs == old_abs or cached_abs.startswith(old_abs + os.sep):
+                    updated_cache[new_abs + cached_abs[len(old_abs):]] = cached_text
+                else:
+                    updated_cache[cached_abs] = cached_text
+            self._content_load_cache = updated_cache
+
+        new_entries: list[WildcardEntry] = []
+        current_old_abs = self.current_entry.abs_path if self.current_entry is not None else None
         for entry in self.entries:
             if entry.folder != old_key and not (old_rel_prefix and entry.folder.startswith(old_rel_prefix)):
+                new_entries.append(entry)
                 continue
             rest = entry.rel_path[len(old_rel_prefix):] if old_rel_prefix else entry.rel_path
             new_rel = f"{new_key}/{rest}" if new_key else rest
             old_rel = entry.rel_path
-            entry.rel_path = new_rel
-            posix_parent = Path(new_rel).parent.as_posix()
-            entry.folder = "" if posix_parent == "." else posix_parent
-            entry.abs_path = str(_safe_resolve_path(Path(new_abs) / Path(*rest.split("/"))))
+            rel_parent = Path(new_rel).parent
+            posix_parent = rel_parent.as_posix()
+            new_folder = "" if posix_parent == "." else posix_parent
+            new_abs_path = str(_safe_resolve_path(Path(new_abs) / Path(*rest.split("/"))))
+            new_thumb = entry.thumbnail_path
             if entry.thumbnail_path:
-                entry.thumbnail_path = str(_safe_resolve_path(Path(new_thumb_root_abs) / Path(entry.thumbnail_path).name))
-            entry.search_text = entry.search_text.replace(old_rel.lower(), new_rel.lower(), 1)
+                thumb_dir = thumbnail_root if posix_parent == "." else (thumbnail_root / rel_parent)
+                new_thumb = str(_safe_resolve_path(thumb_dir / Path(entry.thumbnail_path).name))
+            new_search = entry.search_text.replace(old_rel.lower(), new_rel.lower(), 1)
+            # インプレース変更せず新インスタンスを生成し、list_model.set_entries が差分検知できるようにする
+            updated = replace(
+                entry,
+                rel_path=new_rel,
+                abs_path=new_abs_path,
+                folder=new_folder,
+                thumbnail_path=new_thumb,
+                search_text=new_search,
+            )
+            new_entries.append(updated)
+            if current_old_abs is not None and entry.abs_path == current_old_abs:
+                self.current_entry = updated
+        self.entries = new_entries
         self._rebuild_entry_indexes()
 
     def _delete_folder_from_tree(self, folder_key: str) -> None:
@@ -3342,7 +3817,22 @@ class MainWindow(QMainWindow):
                 self.favorite_paths.clear()
                 self.favorite_paths.update(remaining_favs)
                 self._save_favorites()
+            # メモリ上のエントリとツリーを即時更新（空フォルダ削除時もツリーに残らない）
+            clean_key = folder_key.strip().replace("\\", "/").strip("/")
+            prefix = clean_key + "/"
+            self.entries = [
+                e for e in self.entries
+                if e.folder != clean_key and not e.folder.startswith(prefix)
+            ]
+            if self.current_entry is not None and (
+                self.current_entry.folder == clean_key or self.current_entry.folder.startswith(prefix)
+            ):
+                self.current_entry = None
             self.current_folder_prefix = ""
+            self._rebuild_entry_indexes()
+            self._rebuild_folder_maps()
+            self._rebuild_folder_tree()
+            self.apply_filters()
             self.rescan_library()
             self.statusBar().showMessage(
                 f"フォルダをゴミ箱に移動しました: wildcard={stats['wildcards']} thumbnail={stats['thumbnails']}",
@@ -3359,9 +3849,12 @@ class MainWindow(QMainWindow):
         paths: list[Path] = [txt_path, sidecar_path]
         seen_keys: set[str] = {os.path.normcase(str(p)) for p in paths}
         thumb_root = Path(self.settings.thumbnail_root)
-        gallery_names = build_thumbnail_gallery_index(
-            thumbnail_folder_listing(thumb_root, entry.rel_path)
-        ).get(entry.stem, [])
+        gallery_names = lookup_thumbnail_gallery(
+            build_thumbnail_gallery_index(
+                thumbnail_folder_listing(thumb_root, entry.rel_path)
+            ),
+            entry.stem,
+        )
         thumb_dir = thumb_root / Path(entry.rel_path).parent
         extra_paths: list[Path] = [thumb_dir / name for name in gallery_names]
         if thumb_path is not None:
@@ -3376,6 +3869,9 @@ class MainWindow(QMainWindow):
         return paths
 
     def _rename_card(self, entry: WildcardEntry) -> None:
+        if self.current_entry is not None and self.current_entry.abs_path == entry.abs_path:
+            if not self._confirm_discard_or_save_if_needed():
+                return
         old_name = entry.stem
         new_name, ok = QInputDialog.getText(
             self, "名前を変更", "新しい名前:", text=old_name
@@ -3383,36 +3879,55 @@ class MainWindow(QMainWindow):
         if not ok or not new_name.strip() or new_name.strip() == old_name:
             return
         new_name = new_name.strip()
+        if (
+            new_name in (".", "..")
+            or any(c in new_name for c in '<>:"/\\|?*')
+            or any(ord(c) < 32 for c in new_name)
+        ):
+            QMessageBox.warning(self, "名前変更エラー", "ファイル名に使用できない文字が含まれています。")
+            return
         try:
             src_txt = Path(entry.abs_path)
             src_sidecar = sidecar_metadata_path(src_txt)
             src_thumb = Path(entry.thumbnail_path) if entry.thumbnail_path else None
-            thumb_root = Path(self.settings.thumbnail_root)
-            gallery_names = build_thumbnail_gallery_index(
-                thumbnail_folder_listing(thumb_root, entry.rel_path)
-            ).get(old_name, [])
-            gallery_sources = [src_thumb.parent / name for name in gallery_names] if src_thumb else []
+            thumb_root = _safe_resolve_path(Path(self.settings.thumbnail_root))
+            rel_parent = Path(entry.rel_path).parent
+            thumb_dir = src_thumb.parent if src_thumb is not None else (
+                thumb_root if rel_parent == Path(".") else (thumb_root / rel_parent)
+            )
+            gallery_names = lookup_thumbnail_gallery(
+                build_thumbnail_gallery_index(
+                    thumbnail_folder_listing(thumb_root, entry.rel_path)
+                ),
+                old_name,
+            )
+            gallery_sources = [thumb_dir / name for name in gallery_names]
+            if src_thumb is not None and src_thumb.exists() and not any(
+                os.path.normcase(str(p)) == os.path.normcase(str(src_thumb)) for p in gallery_sources
+            ):
+                gallery_sources.insert(0, src_thumb)
 
             new_txt = src_txt.with_stem(new_name)
             new_sidecar = sidecar_metadata_path(new_txt)
             gallery_targets = [path.with_name(new_name + path.name[len(old_name):]) for path in gallery_sources]
 
-            if new_txt.exists() and new_txt != src_txt:
+            if new_txt.exists() and os.path.normcase(str(new_txt)) != os.path.normcase(str(src_txt)):
                 QMessageBox.warning(self, "名前変更エラー", f"同名のファイルが既に存在します:\n{new_txt.name}")
                 return
-            if new_sidecar.exists() and new_sidecar != src_sidecar:
+            if new_sidecar.exists() and os.path.normcase(str(new_sidecar)) != os.path.normcase(str(src_sidecar)):
                 QMessageBox.warning(self, "名前変更エラー", f"同名のsidecarが既に存在します:\n{new_sidecar.name}")
                 return
-            collisions = [target for target in gallery_targets if target.exists() and target not in gallery_sources]
+            source_norm_set = {os.path.normcase(str(p)) for p in gallery_sources}
+            collisions = [target for target in gallery_targets if target.exists() and os.path.normcase(str(target)) not in source_norm_set]
             if collisions:
                 QMessageBox.warning(self, "名前変更エラー", f"同名のサムネイルが既に存在します:\n{collisions[0].name}")
                 return
 
             # C4: サムネイル退避も新しい名前に追随させる
             backup_source = thumbnail_backup_destination(thumb_root, entry.rel_path)
-            new_rel_path = str(Path(entry.rel_path).parent / f"{new_name}.txt")
+            new_rel_path = f"{rel_parent.as_posix()}/{new_name}.txt" if rel_parent != Path(".") else f"{new_name}.txt"
             backup_target = thumbnail_backup_destination(thumb_root, new_rel_path)
-            if backup_target.exists() and backup_target != backup_source:
+            if backup_target.exists() and os.path.normcase(str(backup_target)) != os.path.normcase(str(backup_source)):
                 QMessageBox.warning(self, "名前変更エラー", f"同名のサムネイル退避が既に存在します:\n{backup_target.name}")
                 return
 
@@ -3426,13 +3941,17 @@ class MainWindow(QMainWindow):
                 backup_target.parent.mkdir(parents=True, exist_ok=True)
                 backup_source.rename(backup_target)
 
+            if hasattr(self, "_content_load_cache"):
+                self._content_load_cache.pop(entry.abs_path, None)
             if entry.abs_path in self.favorite_paths:
                 self.favorite_paths.discard(entry.abs_path)
-                self.favorite_paths.add(str(new_txt))
+                self.favorite_paths.add(str(_safe_resolve_path(new_txt)))
                 self._save_favorites()
 
             self.repo.delete_entry(entry.abs_path)
-            self.repo.refresh_entry(self.settings, new_txt)
+            updated = self.repo.refresh_entry(self.settings, new_txt)
+            if self.current_entry is not None and self.current_entry.abs_path == entry.abs_path:
+                self.current_entry = updated
 
             self.load_cached_entries()
             self.statusBar().showMessage(f"名前を '{new_name}' に変更しました。", 6000)
@@ -3600,10 +4119,16 @@ class MainWindow(QMainWindow):
                     skipped += 1
                     continue
                 moved_entries[old_abs] = new_entry
-                # お気に入りは abs_path で管理しているため、移動後も追従させる
+                if hasattr(self, "_content_load_cache"):
+                    self._content_load_cache.pop(old_abs, None)
+                    self._content_load_cache.pop(new_entry.abs_path, None)
+                # お気に入りは abs_path で管理しているため、移動後も追従させる。
+                # 上書き移動で移動元がお気に入りでない場合は、上書きされた旧カードのお気に入り登録を外す。
                 if old_abs in self.favorite_paths:
                     self.favorite_paths.discard(old_abs)
                     self.favorite_paths.add(new_entry.abs_path)
+                elif conflict_policy == "overwrite":
+                    self.favorite_paths.discard(new_entry.abs_path)
                 moved += 1
             except Exception as exc:
                 errors.append(f"{entry.name}: {exc}")
@@ -3721,7 +4246,7 @@ class MainWindow(QMainWindow):
                         break
                 if target_index is not None:
                     self.card_view.setCurrentIndex(self.list_model.index(target_index, 0))
-                elif (self.settings.hide_lost_cards or getattr(self, "_show_lost_only", False)) and any(e.abs_path == selected_abs for e in self.entries):
+                else:
                     if self.is_edit_mode and self.editor.document().isModified():
                         return
                     selection = self.card_view.selectionModel()
@@ -3741,6 +4266,7 @@ class MainWindow(QMainWindow):
     def _clear_detail(self) -> None:
         self.current_entry = None
         self._set_edit_mode(False)
+        self._is_content_loading = False
         self._path_label_text = "ファイル未選択"
         self._refresh_path_label()
         self._update_preview_pixmap()
@@ -3748,6 +4274,8 @@ class MainWindow(QMainWindow):
         self._apply_lora_list_height(0)
         self.prompt_tags_edit.set_tags([])
         self.editor.clear()
+        self._update_copy_buttons_state()
+        self._refresh_modifier_preview()
 
     def _on_card_selection_changed(self, current: QModelIndex, previous: QModelIndex) -> None:
         entry = self.list_model.entry_at(current)
@@ -3776,6 +4304,15 @@ class MainWindow(QMainWindow):
                 total = self.list_model.variant_count(entry)
                 self.show_toast(f"{page}/{total}枚目を表示")
                 return
+        # 初回ダブルクリックで未キャッシュの場合、非同期読込完了前だと editor が「読み込み中...」
+        # のままコピーされてしまうため、コピー前に同期読込して本文を確定させる。
+        if entry.abs_path not in self._content_load_cache:
+            try:
+                loaded = self.repo.load_entry_content(Path(entry.abs_path))
+                self._on_entry_content_loaded(entry.abs_path, loaded)
+            except Exception as exc:
+                self._on_entry_content_failed(entry.abs_path, str(exc))
+                return
         # トーストは copy_all_text 側が出す（LoRA欠損時は警告に差し替わる）
         self.copy_all_text(True)
 
@@ -3790,15 +4327,23 @@ class MainWindow(QMainWindow):
         cached_content = self._content_load_cache.get(entry.abs_path)
         if cached_content is not None:
             # H10 修正: 参照されたエントリを最新としてマーク
+            self._is_content_loading = False
             self._content_load_cache.move_to_end(entry.abs_path)
-            self.prompt_tags_edit.set_tags(parse_prompt_tags(cached_content))
-            self.editor.setPlainText(cached_content)
+            with QSignalBlocker(self.prompt_tags_edit):
+                self.prompt_tags_edit.set_tags(parse_prompt_tags(cached_content))
+            with QSignalBlocker(self.editor):
+                self.editor.setPlainText(cached_content)
         else:
-            self.prompt_tags_edit.set_tags([])
-            self.editor.setPlainText("読み込み中...")
+            self._is_content_loading = True
+            with QSignalBlocker(self.prompt_tags_edit):
+                self.prompt_tags_edit.set_tags([])
+            with QSignalBlocker(self.editor):
+                self.editor.setPlainText("読み込み中...")
             self._queue_entry_content_load(entry.abs_path)
         self._preview_cache_key = None
         self._update_preview_pixmap()
+        self._update_copy_buttons_state()
+        self._refresh_modifier_preview()
 
     def _queue_entry_content_load(self, abs_path: str) -> None:
         if not hasattr(self, "_content_load_signals"):
@@ -3825,19 +4370,26 @@ class MainWindow(QMainWindow):
         if self.current_entry is None or self.current_entry.abs_path != abs_path:
             return
         self.current_entry.content = content
+        self._is_content_loading = False
         if self.editor.toPlainText() != content:
             with QSignalBlocker(self.editor):
                 self.editor.setPlainText(content)
-        self.prompt_tags_edit.set_tags(parse_prompt_tags(content))
+        with QSignalBlocker(self.prompt_tags_edit):
+            self.prompt_tags_edit.set_tags(parse_prompt_tags(content))
+        self._update_copy_buttons_state()
+        self._refresh_modifier_preview()
 
     @Slot(str, str)
     def _on_entry_content_failed(self, abs_path: str, message: str) -> None:
         if self.current_entry is None or self.current_entry.abs_path != abs_path:
             return
+        self._is_content_loading = False
         if self.editor.toPlainText() != "":
             with QSignalBlocker(self.editor):
                 self.editor.setPlainText("")
         self.editor.setPlaceholderText(f"本文の読み込みに失敗しました: {message}")
+        self._update_copy_buttons_state()
+        self._refresh_modifier_preview()
 
     def _set_edit_mode(self, enabled: bool) -> None:
         self.is_edit_mode = enabled and self.current_entry is not None
@@ -3944,8 +4496,12 @@ class MainWindow(QMainWindow):
         restore_thumb_action = menu.addAction("前回のサムネイルに戻す...")
         random_action = menu.addAction("固定プロンプトに入れる")
         menu.addSeparator()
-        copy_all_action = menu.addAction("LoRAありでコピー")
-        copy_all_without_action = menu.addAction("LoRAなしでコピー")
+        copy_all_without_action = None
+        if entry.lora_names:
+            copy_all_action = menu.addAction("LoRAありでコピー")
+            copy_all_without_action = menu.addAction("LoRAなしでコピー")
+        else:
+            copy_all_action = menu.addAction("コピー")
         if entry.lora_names:
             search_menu = menu.addMenu("LoRAで絞り込み")
             for name in entry.lora_names:
@@ -3963,7 +4519,7 @@ class MainWindow(QMainWindow):
         if action == fav_action:
             self._toggle_favorites(selected_entries, remove=all_fav)
         elif action == thumb_action:
-            self.generate_thumbnail_for_current(selected_entries)
+            self.open_thumbnail_generation_dialog(selected_entries)
         elif action == assign_thumb_action:
             self.assign_thumbnail_from_image(entry)
         elif action == add_thumb_action:
@@ -3977,8 +4533,10 @@ class MainWindow(QMainWindow):
         elif action == random_action:
             self.open_random_generation(entry)
         elif action == copy_all_action:
+            self._ensure_entry_loaded_for_copy(entry)
             self.copy_all_text(True)
-        elif action == copy_all_without_action:
+        elif copy_all_without_action is not None and action == copy_all_without_action:
+            self._ensure_entry_loaded_for_copy(entry)
             self.copy_all_text(False)
         elif action == explorer_action:
             self._open_in_explorer(entry)
@@ -4112,11 +4670,14 @@ class MainWindow(QMainWindow):
                 self._show_info("サムネフォルダ", f"サムネイルフォルダが見つかりません:\n{thumb_path}\n\n親フォルダも存在しません:\n{parent}")
 
     def _sync_editor_from_prompt_tags(self) -> None:
-        text = ", ".join(self.prompt_tags_edit.tags())
-        if self.editor.toPlainText() == text:
+        if not self.is_edit_mode:
             return
-        with QSignalBlocker(self.editor):
-            self.editor.setPlainText(text)
+        text = ", ".join(self.prompt_tags_edit.tags())
+        if self.editor.toPlainText() != text:
+            with QSignalBlocker(self.editor):
+                self.editor.setPlainText(text)
+        self._update_copy_buttons_state()
+        self._refresh_modifier_preview()
 
     def _sync_tags_from_editor(self) -> None:
         if not self.is_edit_mode:
@@ -4127,6 +4688,8 @@ class MainWindow(QMainWindow):
         if tags != current:
             with QSignalBlocker(self.prompt_tags_edit):
                 self.prompt_tags_edit.set_tags(tags)
+        self._update_copy_buttons_state()
+        self._refresh_modifier_preview()
 
     def save_current_entry(self) -> bool:
         if not self.current_entry:
@@ -4204,8 +4767,148 @@ class MainWindow(QMainWindow):
         self.card_view.viewport().update()
         self._show_entry(updated)
 
+    def _current_angle_key(self) -> str:
+        combo = getattr(self, "angle_combo", None)
+        if combo is None:
+            return "original"
+        return str(combo.currentData() or "original")
+
+    def _current_expression_key(self) -> str:
+        combo = getattr(self, "expression_combo", None)
+        if combo is None:
+            return "original"
+        return str(combo.currentData() or "original")
+
+    def _randomize_combo_non_original(self, combo: QComboBox) -> None:
+        candidates = [i for i in range(combo.count()) if str(combo.itemData(i) or "original") != "original"]
+        if not candidates:
+            return
+        current = combo.currentIndex()
+        pool = [i for i in candidates if i != current] or candidates
+        combo.setCurrentIndex(random.choice(pool))
+
+    def _randomize_angle(self) -> None:
+        self._randomize_combo_non_original(self.angle_combo)
+
+    def _randomize_expression(self) -> None:
+        self._randomize_combo_non_original(self.expression_combo)
+
+    def _reset_angle(self) -> None:
+        self.angle_combo.setCurrentIndex(0)
+
+    def _reset_expression(self) -> None:
+        self.expression_combo.setCurrentIndex(0)
+
+    def _on_modifier_changed(self) -> None:
+        angle_key = self._current_angle_key()
+        expr_key = self._current_expression_key()
+        angle_preset = ANGLE_PRESET_MAP.get(angle_key) or ANGLE_PRESET_MAP["original"]
+        expr_preset = EXPRESSION_PRESET_MAP.get(expr_key) or EXPRESSION_PRESET_MAP["original"]
+        if angle_preset.phrase:
+            self.angle_combo.setToolTip(f"{i18n.tr(angle_preset.label)}: {angle_preset.phrase}")
+        else:
+            self.angle_combo.setToolTip(i18n.tr("元のまま"))
+        if expr_preset.phrase:
+            self.expression_combo.setToolTip(f"{i18n.tr(expr_preset.label)}: {expr_preset.phrase}")
+        else:
+            self.expression_combo.setToolTip(i18n.tr("元のまま"))
+        self.angle_reset_button.setEnabled(angle_key != "original")
+        self.expression_reset_button.setEnabled(expr_key != "original")
+        self._refresh_modifier_preview()
+
+    def _refresh_modifier_preview(self) -> None:
+        container = getattr(self, "modifier_preview_container", None)
+        if container is None:
+            return
+        angle = self._current_angle_key()
+        expression = self._current_expression_key()
+        if angle == "original" and expression == "original":
+            container.hide()
+            return
+        container.show()
+        if self.current_entry is None or self._is_content_loading:
+            self.modifier_status_label.hide()
+            self.modifier_warning_label.hide()
+            self.modifier_preview_edit.clear()
+            self.modifier_preview_edit.hide()
+            return
+        raw_text = self.editor.toPlainText()
+        res = apply_modifiers(raw_text, angle=angle, expression=expression)
+        if res.applied_lines == 0:
+            self.modifier_status_label.setText(i18n.tr("タグ形式のため適用対象外（そのままコピー）"))
+            self.modifier_status_label.show()
+            self.modifier_warning_label.hide()
+            self.modifier_preview_edit.hide()
+            return
+        if res.skipped_non_natural > 0:
+            self.modifier_status_label.setText(
+                i18n.tr("{total}行中{applied}行に適用").format(
+                    total=res.total_nonempty_lines, applied=res.applied_lines
+                )
+            )
+            self.modifier_status_label.show()
+        else:
+            self.modifier_status_label.hide()
+        if res.warnings:
+            self.modifier_warning_label.setText(" / ".join(i18n.tr(w) for w in res.warnings))
+            self.modifier_warning_label.show()
+        else:
+            self.modifier_warning_label.hide()
+        self.modifier_preview_edit.setPlainText(res.text)
+        self.modifier_preview_edit.show()
+
+    def _current_entry_has_lora(self) -> bool:
+        if self.current_entry is None:
+            return False
+        if self._is_content_loading:
+            return bool(self.current_entry.lora_names)
+        return bool(extract_lora_names(self.editor.toPlainText()))
+
+    def _update_copy_buttons_state(self) -> None:
+        with_btn = getattr(self, "copy_all_with_lora_button", None)
+        without_btn = getattr(self, "copy_all_without_lora_button", None)
+        if with_btn is None or without_btn is None:
+            return
+        has_entry = self.current_entry is not None
+        has_lora = self._current_entry_has_lora()
+        if has_lora:
+            with_btn.setText(i18n.tr("LoRAありでコピー"))
+            with_btn.setToolTip(i18n.tr("カード本文を <lora:...> タグ付きのままコピー"))
+            with_btn.show()
+            with_btn.setEnabled(has_entry)
+            without_btn.setText(i18n.tr("LoRAなしでコピー"))
+            without_btn.show()
+            without_btn.setEnabled(has_entry)
+        else:
+            with_btn.setText(i18n.tr("コピー"))
+            with_btn.setToolTip(i18n.tr("カード本文をコピー"))
+            with_btn.show()
+            with_btn.setEnabled(has_entry)
+            without_btn.hide()
+
+    def _ensure_entry_loaded_for_copy(self, entry: WildcardEntry) -> None:
+        if self.current_entry is not entry:
+            self.current_entry = entry
+            self._show_entry(entry)
+        if entry.abs_path not in self._content_load_cache:
+            try:
+                loaded = self.repo.load_entry_content(Path(entry.abs_path))
+                self._on_entry_content_loaded(entry.abs_path, loaded)
+            except Exception as exc:
+                self._on_entry_content_failed(entry.abs_path, str(exc))
+
+    def _build_copy_output(self, raw_text: str, include_lora: bool) -> tuple[str, ModifyResult]:
+        angle = self._current_angle_key()
+        expression = self._current_expression_key()
+        mod_result = apply_modifiers(raw_text, angle=angle, expression=expression)
+        if include_lora:
+            out_text = mod_result.text.strip()
+        else:
+            out_text = strip_lora_tags(mod_result.text).lstrip(", ").strip()
+        return out_text, mod_result
+
     def _prepare_copy_text(self, text: str, include_lora: bool) -> str:
-        return text.strip() if include_lora else strip_lora_tags(text)
+        return self._build_copy_output(text, include_lora)[0]
 
     def copy_all_text(self, include_lora: bool | None = None) -> list[str]:
         """全文をクリップボードへコピーし、実在しないLoRA名の一覧を返す。
@@ -4217,20 +4920,50 @@ class MainWindow(QMainWindow):
         """
         if not self.current_entry:
             return []
+        raw_text = self.editor.toPlainText()
+        has_lora = bool(extract_lora_names(raw_text))
         include = self.settings.include_lora_on_copy if include_lora is None else include_lora
-        text = self._prepare_copy_text(self.editor.toPlainText(), include)
+        text, mod_result = self._build_copy_output(raw_text, include)
         QApplication.clipboard().setText(text, QClipboard.Clipboard)
-        missing = self._missing_copy_lora_names(text) if include else []
+        missing = self._missing_copy_lora_names(text) if (include and has_lora) else []
+
+        angle = self._current_angle_key()
+        expression = self._current_expression_key()
+        mod_summary = ""
+        if angle != "original" or expression != "original":
+            if mod_result.applied_lines == 0:
+                mod_summary = i18n.tr("タグ形式のため未適用")
+            else:
+                parts: list[str] = []
+                if angle != "original":
+                    angle_label = i18n.tr(ANGLE_PRESET_MAP[angle].label)
+                    parts.append(f"{i18n.tr('アングル')}: {angle_label}")
+                if expression != "original":
+                    expr_label = i18n.tr(EXPRESSION_PRESET_MAP[expression].label)
+                    parts.append(f"{i18n.tr('表情')}: {expr_label}")
+                mod_summary = " / ".join(parts)
+
         if missing:
             shown = "、".join(missing[:3]) + ("…" if len(missing) > 3 else "")
+            suffix = f"（{mod_summary}）" if mod_summary else ""
             self.statusBar().showMessage(
                 f"コピーしました（LoRAあり）／実在しないLoRA {len(missing)}件: {shown}"
-                "　※「LoRAなし」でコピーすると安全です", 8000)
+                f"　※「LoRAなし」でコピーすると安全です{suffix}", 8000)
             # 名前を自力で読む時間が必要なので、確認トーストより長めに出す
             self.show_toast(f"LoRAが見つかりません（削除済み）\n{shown}", 5000)
+        elif has_lora:
+            lora_tag = "LoRAあり" if include else "LoRAなし"
+            status_detail = f"{lora_tag} / {mod_summary}" if mod_summary else lora_tag
+            self.statusBar().showMessage(f"全文をコピーしました（{status_detail}）", 3000)
+            if mod_summary:
+                toast_prefix = "" if include else "LoRAなし / "
+                self.show_toast(f"コピーしました（{toast_prefix}{mod_summary}）")
+            else:
+                self.show_toast("コピーしました" if include else "コピーしました（LoRAなし）")
         else:
-            self.statusBar().showMessage(f"全文をコピーしました（{'LoRAあり' if include else 'LoRAなし'}）", 3000)
-            self.show_toast("コピーしました" if include else "コピーしました（LoRAなし）")
+            msg = f"コピーしました（{mod_summary}）" if mod_summary else "コピーしました"
+            self.statusBar().showMessage(msg, 3000)
+            self.show_toast(msg)
         return missing
     # -------------------------------------------------------------------------
     # お気に入り機能
@@ -4291,8 +5024,8 @@ class MainWindow(QMainWindow):
             if e.abs_path in target_paths:
                 idx = self.list_model.index(row, 0)
                 self.list_model.dataChanged.emit(idx, idx, [Qt.DecorationRole])
-        # お気に入りフォルダを表示中の場合はフィルターを再適用してカードを更新
-        if self.current_folder_prefix == "__favorites__":
+        # お気に入りフォルダ（配下サブフォルダ含む）を表示中の場合はフィルターを再適用してカードを更新
+        if self.current_folder_prefix == "__favorites__" or self.current_folder_prefix.startswith("__favorites__/"):
             self.apply_filters()
         # ★ お気に入り 配下の階層（元フォルダのミラー）を更新
         self._refresh_favorites_tree()
@@ -4312,12 +5045,18 @@ class MainWindow(QMainWindow):
         明示して延ばす。
         """
         if self.toast_popup is not None:
-            self.toast_popup.close()
-        self.toast_popup = ToastPopup(self, message)
+            try:
+                self.toast_popup.close()
+            except RuntimeError:
+                pass
+            self.toast_popup = None
+        toast = ToastPopup(self, message)
+        self.toast_popup = toast
+        toast.destroyed.connect(lambda _obj=None, t=toast: setattr(self, "toast_popup", None) if self.toast_popup is t else None)
         if ms is None:
-            self.toast_popup.show_for()
+            toast.show_for()
         else:
-            self.toast_popup.show_for(ms)
+            toast.show_for(ms)
 
     def _advance_thumbnail_loading_animation(self) -> None:
         if not self.thumbnail_loading_message:
@@ -4363,7 +5102,7 @@ class MainWindow(QMainWindow):
         # バッチキューに残りがあれば次を開始
         if self._thumbnail_batch_queue and not self._thumbnail_batch_cancelled:
             QTimer.singleShot(100, self._start_next_thumbnail_in_batch)
-        elif self._thumbnail_batch_total > 1 or self._thumbnail_batch_cancelled:
+        elif self._thumbnail_batch_total >= 1 or self._thumbnail_batch_cancelled:
             self._finish_thumbnail_batch()
 
     def _on_thumbnail_generation_failed(self, message: str) -> None:
@@ -4385,7 +5124,7 @@ class MainWindow(QMainWindow):
         # バッチキューに残りがあれば次を開始（キャンセル時は停止）
         if self._thumbnail_batch_queue and not self._thumbnail_batch_cancelled:
             QTimer.singleShot(100, self._start_next_thumbnail_in_batch)
-        elif self._thumbnail_batch_total > 1 or self._thumbnail_batch_cancelled:
+        elif self._thumbnail_batch_total >= 1 or self._thumbnail_batch_cancelled:
             self._finish_thumbnail_batch()
 
     def _choose_import_conflict_policy(self, title: str, message: str) -> str | None:
@@ -4502,7 +5241,8 @@ class MainWindow(QMainWindow):
         return path
 
     def _write_thumbnail_image(self, source: str, dest: Path) -> bool:
-        """画像をサムネイル保存先（WEBP q82）へ書き出す。生成時と同じ形式・同じ上限。"""
+        """画像をサムネイル保存先（WEBP q82）へアトミックに書き出す。生成時と同じ形式・同じ上限。"""
+        temp_path: Path | None = None
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             with Image.open(source) as src:
@@ -4514,19 +5254,41 @@ class MainWindow(QMainWindow):
                     (max(1, round(image.width * scale)), max(1, round(image.height * scale))),
                     Image.LANCZOS,
                 )
+            fd, temp_name = tempfile.mkstemp(prefix=f".{dest.stem}.", suffix=".webp.tmp", dir=dest.parent)
+            os.close(fd)
+            temp_path = Path(temp_name)
+            image.save(temp_path, "WEBP", quality=82, method=6)
             # C4: 1枚目への上書き時は生成経路と同じく前世代を退避する（.gN 追加時は対象外）
             thumb_root = _safe_resolve_path(Path(self.settings.thumbnail_root))
             try:
-                rel = dest.relative_to(thumb_root)
+                rel = _safe_resolve_path(dest).relative_to(thumb_root)
             except ValueError:
                 rel = None
             if rel is not None and rel.name.endswith(".preview.webp") and "_preview_thumbs" not in rel.parts:
                 card_stem = rel.name.removesuffix(".preview.webp")
                 backup_dest = thumb_root / THUMB_BACKUP_SUBDIR / rel.parent / f"{card_stem}.preview.webp.bak"
-                backup_existing_thumbnail(dest, backup_dest)
-            image.save(dest, "WEBP", quality=82, method=6)
+                # 既存の1枚目が .preview.webp 以外の拡張子（.png/.jpg 等）で存在していた場合も退避対象にする
+                alt_first: Path | None = None
+                if not dest.exists():
+                    for ext in (".png", ".jpg", ".jpeg", ".webp"):
+                        for cand_name in (f"{card_stem}.preview{ext}", f"{card_stem}{ext}"):
+                            cand = dest.parent / cand_name
+                            if cand.exists() and os.path.normcase(str(cand)) != os.path.normcase(str(dest)):
+                                alt_first = cand
+                                break
+                        if alt_first is not None:
+                            break
+                if dest.exists():
+                    backup_existing_thumbnail(dest, backup_dest)
+                elif alt_first is not None:
+                    backup_existing_thumbnail(alt_first, backup_dest)
+                    move_to_trash(alt_first)
+            safe_replace(temp_path, dest)
+            temp_path = None
             return True
         except Exception as exc:
+            if temp_path is not None and temp_path.exists():
+                move_to_trash(temp_path)
             self._show_error("サムネイル登録エラー", f"{source}\n\n{exc}")
             return False
 
@@ -4573,7 +5335,7 @@ class MainWindow(QMainWindow):
             os.close(fd)
             try:
                 shutil.copy2(backup, temp_name)
-                os.replace(temp_name, dest)
+                safe_replace(temp_name, dest)
             except Exception:
                 move_to_trash(temp_name)
                 raise
@@ -4727,6 +5489,68 @@ class MainWindow(QMainWindow):
             text += "\n※ランダムワイルドカード合成分は含まれません（生成時に1行合成されます）"
         return self._ask_yes_no(title, text, default_button=QMessageBox.No) == QMessageBox.Yes
 
+    def open_thumbnail_generation_dialog(self, entries: list[WildcardEntry] | None = None) -> None:
+        """右クリック／ツールメニューから毎回サムネイル生成オプションダイアログを開く。"""
+        from .thumbnail_generation_dialog import ThumbnailGenerationDialog
+
+        if (
+            (self.thumbnail_generation_thread is not None and self.thumbnail_generation_thread.isRunning())
+            or (self._missing_thumb_thread is not None and self._missing_thumb_thread.isRunning())
+        ):
+            self._show_info("サムネイル生成", "別のサムネイル生成が実行中です。")
+            return
+
+        # QAction.triggered は checked(bool) を渡してくる場合があるため list 以外は無視
+        selected_entries: list[WildcardEntry] = []
+        if isinstance(entries, list) and entries:
+            seen_paths: set[str] = set()
+            for e in entries:
+                if e is not None and e.abs_path not in seen_paths:
+                    seen_paths.add(e.abs_path)
+                    selected_entries.append(e)
+        else:
+            selected_entries = self._selected_card_entries(self.current_entry)
+
+        if not selected_entries:
+            self._show_info("サムネイル生成", "先に wildcard を選択してください。")
+            return
+
+        roots = [root for root in self._lora_search_roots() if root.is_dir()]
+        index = self._refresh_lora_weight_index() if roots else {}
+        weight_names = set(index) if roots else None
+
+        dialog = ThumbnailGenerationDialog(
+            selected_entries,
+            self.settings,
+            base_map=self._lora_base_model_map,
+            lora_weight_names=weight_names,
+            initial_options=self._last_thumb_gen_options,
+            parent=self,
+        )
+        QTimer.singleShot(0, lambda: self._center_window(dialog))
+        if dialog.exec() != QDialog.Accepted:
+            return
+        self._last_thumb_gen_options = dialog.build_options()
+        self.settings.thumb_gen_options = self._last_thumb_gen_options.to_dict()
+        try:
+            self.ui_state_store.save(self.settings)
+        except Exception as exc:
+            log.warning("サムネイル生成オプションの保存に失敗しました: %s", exc)
+        jobs = dialog.planned_jobs()
+        if not jobs:
+            return
+        if not self._ensure_generation_service_ready():
+            return
+
+        self._thumbnail_batch_weight_names = weight_names
+        self._thumbnail_batch_api = ThumbnailApiClient()
+        self._thumbnail_batch_queue = [job.entry for job in jobs]
+        self._thumbnail_batch_job_map = {job.entry.abs_path: job for job in jobs}
+        self._thumbnail_batch_total = len(jobs)
+        self._thumbnail_batch_use_random = False
+        self._thumbnail_batch_cancelled = False
+        self._start_next_thumbnail_in_batch()
+
     def generate_thumbnail_for_current(self, entries: list[WildcardEntry] | None = None) -> None:
         """選択中のカード（単数または複数）のサムネイルを生成する。
 
@@ -4734,7 +5558,10 @@ class MainWindow(QMainWindow):
         sd-webui API は単一画像生成しかサポートしないため、アプリ側で
         キューイングして1枚ずつ処理する。
         """
-        if self.thumbnail_generation_thread is not None and self.thumbnail_generation_thread.isRunning():
+        if (
+            (self.thumbnail_generation_thread is not None and self.thumbnail_generation_thread.isRunning())
+            or (self._missing_thumb_thread is not None and self._missing_thumb_thread.isRunning())
+        ):
             self._show_info("サムネイル生成", "別のサムネイル生成が実行中です。")
             return
 
@@ -4769,6 +5596,7 @@ class MainWindow(QMainWindow):
 
         # バッチ状態を初期化
         self._thumbnail_batch_queue = list(selected_entries)
+        self._thumbnail_batch_job_map = {}
         self._thumbnail_batch_total = len(selected_entries)
         self._thumbnail_batch_use_random = use_random
         self._thumbnail_batch_cancelled = False
@@ -4829,23 +5657,36 @@ class MainWindow(QMainWindow):
         # （右パネルの表示は現在の選択を維持するため、current_entry は更新しない）
 
         # 進捗表示
+        job = self._thumbnail_batch_job_map.get(entry.abs_path)
+        preset = getattr(job, "preset", None) if job is not None else None
+        preset_tag = f"[{preset.label}] " if preset is not None else ""
         done = self._thumbnail_batch_total - len(self._thumbnail_batch_queue)
         if self._thumbnail_batch_total > 1:
-            msg = f"サムネイルを生成中... ({done}/{self._thumbnail_batch_total})\n{entry.stem}"
+            msg = f"サムネイルを生成中... ({done}/{self._thumbnail_batch_total})\n{preset_tag}{entry.stem}"
         else:
-            msg = "サムネイルを生成中...\n画像を準備しています..."
+            msg = f"サムネイルを生成中...\n{preset_tag}画像を準備しています..."
         self._start_thumbnail_loading_feedback(msg)
         self.statusBar().showMessage(
-            f"サムネイルを生成中... ({done}/{self._thumbnail_batch_total})" if self._thumbnail_batch_total > 1 else "サムネイルを生成中...",
+            f"{preset_tag}サムネイルを生成中... ({done}/{self._thumbnail_batch_total})"
+            if self._thumbnail_batch_total > 1
+            else f"{preset_tag}サムネイルを生成中...",
             0,
         )
 
         worker_settings = copy.copy(self.settings)
         worker_settings.thumbnail_random_wildcard = self._thumbnail_batch_use_random
         self.thumbnail_generation_thread = QThread(self)
+        manifest_path = (self.app_dir / "logs" / "thumbnail_manifest.jsonl") if job is not None else None
         self.thumbnail_generation_worker = SingleThumbnailWorker(
-            self.db_path, worker_settings, entry,
-            self._thumbnail_batch_weight_names, self._thumbnail_batch_api,
+            self.db_path,
+            worker_settings,
+            entry,
+            self._thumbnail_batch_weight_names,
+            self._thumbnail_batch_api,
+            preset=preset,
+            character_tag=getattr(job, "character_tag", None) if job is not None else None,
+            character_source=getattr(job, "character_source", "") if job is not None else "",
+            manifest_path=manifest_path,
         )
         self.thumbnail_generation_worker.moveToThread(self.thumbnail_generation_thread)
         self.thumbnail_generation_thread.started.connect(self.thumbnail_generation_worker.run)
@@ -4884,6 +5725,7 @@ class MainWindow(QMainWindow):
             self._thumbnail_batch_cancelled = False
         else:
             self._thumbnail_batch_queue = []
+            self._thumbnail_batch_job_map = {}
             self._thumbnail_batch_total = 0
             self._thumbnail_batch_use_random = False
             self._thumbnail_batch_weight_names = None
@@ -4921,6 +5763,7 @@ class MainWindow(QMainWindow):
         remaining = [entry for entry in self._thumbnail_batch_queue if Path(entry.abs_path).exists()]
         self._thumbnail_batch_queue = remaining
         if not remaining:
+            self._thumbnail_batch_job_map = {}
             self._thumbnail_batch_total = 0
             self._thumbnail_batch_use_random = False
             self._thumbnail_batch_weight_names = None
@@ -4942,7 +5785,10 @@ class MainWindow(QMainWindow):
         同期ループを回していたが、QThread + MissingThumbnailBatchWorker に
         置き換えてフリーズとリエントラントバグを解消した。
         """
-        if self._missing_thumb_thread is not None and self._missing_thumb_thread.isRunning():
+        if (
+            (self._missing_thumb_thread is not None and self._missing_thumb_thread.isRunning())
+            or (self.thumbnail_generation_thread is not None and self.thumbnail_generation_thread.isRunning())
+        ):
             self._show_info("不足サムネイル一括生成", "別のサムネイル生成が実行中です。")
             return
         targets = [entry for entry in self.filtered_entries if not entry.has_thumbnail]
@@ -4991,7 +5837,10 @@ class MainWindow(QMainWindow):
 
     def _resume_missing_thumbnails(self) -> None:
         """C7: 中断した不足分バッチの残件だけを再開する。"""
-        if self._missing_thumb_thread is not None and self._missing_thumb_thread.isRunning():
+        if (
+            (self._missing_thumb_thread is not None and self._missing_thumb_thread.isRunning())
+            or (self.thumbnail_generation_thread is not None and self.thumbnail_generation_thread.isRunning())
+        ):
             self._show_info("不足サムネイル一括生成", "別のサムネイル生成が実行中です。")
             return
         remaining: list[WildcardEntry] = []
@@ -5137,8 +5986,12 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard_or_save_if_needed():
             event.ignore()
             return
-        # サムネイルバッチ生成をキャンセル
+        # サムネイルバッチ生成・起動差分スキャン予約・LoRA ベースモデルスキャンをキャンセル
+        self._startup_rescan_timer.stop()
         self._cancel_thumbnail_batch()
+        cancel_ev = getattr(self, "_lora_base_scan_cancel", None)
+        if cancel_ev is not None:
+            cancel_ev.set()
         worker_threads = (
             (self.rescan_worker, self.rescan_thread),
             (self._missing_thumb_worker, self._missing_thumb_thread),
@@ -5151,13 +6004,12 @@ class MainWindow(QMainWindow):
                 return
         # Let outstanding thumbnail/content jobs finish cleanly so they do not
         # emit into deleted QObject signal sources during shutdown.
-        self._api_monitor.stop()
-        if not self._api_monitor.wait(5000):
-            self._show_error("終了待ち", "API監視の終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
-            event.ignore()
-            return
         if not QThreadPool.globalInstance().waitForDone(5000):
             self._show_error("終了待ち", "バックグラウンド処理の終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
+            event.ignore()
+            return
+        if not self.list_model.thread_pool.waitForDone(5000):
+            self._show_error("終了待ち", "サムネイル読込の終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
             event.ignore()
             return
         for thread in (self.cached_load_thread, self.thumbnail_generation_thread):
@@ -5165,6 +6017,12 @@ class MainWindow(QMainWindow):
                 self._show_error("終了待ち", "サムネイル処理の終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
                 event.ignore()
                 return
+        self._api_monitor.stop()
+        if not self._api_monitor.wait(5000):
+            self._show_error("終了待ち", "API監視の終了を5秒以内に確認できませんでした。処理完了後にもう一度閉じてください。")
+            event.ignore()
+            return
+        self._generation_service.finish_generation(self.settings)
         self._stop_thumbnail_loading_feedback()
         self._cleanup_wildcard_preview_thumbnails()
         normal = self.normalGeometry()

@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import random
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,7 +27,7 @@ from .repository import (
     _safe_resolve_path,
 )
 from .repository import extract_lora_names
-from .thumbnail_model import lora_names_missing_weights
+from .thumbnail_model import lora_name_key, lora_names_missing_weights
 
 
 def collect_txt_files(root: Path, include_subfolders: bool) -> list[Path]:
@@ -81,19 +82,27 @@ class RandomGenerationWorker(QObject):
         self.repo = repo
         self.request = request
         self._eligible_cache: dict[tuple[str, bool], list[tuple[Path, str]]] = {}
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
     def _pick_random_prompt(self, root_text: str, include_subfolders: bool) -> tuple[str, str]:
         root = Path(root_text)
-        cache_key = (str(root.resolve()) if root.exists() else str(root), include_subfolders)
+        cache_key = (str(_safe_resolve_path(root)) if root.exists() else str(root), include_subfolders)
         if self.request.lora_weight_names is None:
-            candidates = collect_txt_files(root, include_subfolders)
-            if not candidates:
+            eligible = self._eligible_cache.get(cache_key)
+            if eligible is None:
+                eligible = []
+                for candidate in collect_txt_files(root, include_subfolders):
+                    content = self.repo.load_entry_content(candidate)
+                    prompt = extract_prompt_line(content)
+                    if prompt:
+                        eligible.append((candidate, prompt))
+                self._eligible_cache[cache_key] = eligible
+            if not eligible:
                 raise FileNotFoundError(f"ワイルドカード候補が見つかりません: {root}")
-            path = random.choice(candidates)
-            content = self.repo.load_entry_content(path)
-            prompt = extract_prompt_line(content)
-            if not prompt:
-                raise ValueError(f"プロンプトとして使える行がありません: {path}")
+            path, prompt = random.choice(eligible)
             return prompt, str(path)
         eligible = self._eligible_cache.get(cache_key)
         if eligible is None:
@@ -178,16 +187,18 @@ class RandomGenerationWorker(QObject):
         images = data.get("images") or []
         if not images:
             raise ValueError("API から画像が返りませんでした。")
-        parameters_text, extra_metadata = self._build_png_metadata(
-            prompt=prompt,
-            negative_prompt=self.request.negative_prompt.strip(),
-            wildcard_text=wildcard_text,
-            wildcard_source=wildcard_source,
-            payload=payload,
-            api_data=data,
-        )
         saved_paths: list[str] = []
-        for image_index, image_data in enumerate(images, start=1):
+        for idx0, image_data in enumerate(images):
+            image_index = idx0 + 1
+            parameters_text, extra_metadata = self._build_png_metadata(
+                prompt=prompt,
+                negative_prompt=self.request.negative_prompt.strip(),
+                wildcard_text=wildcard_text,
+                wildcard_source=wildcard_source,
+                payload=payload,
+                api_data=data,
+                image_index=idx0,
+            )
             image_bytes = base64.b64decode(str(image_data).split(",", 1)[-1])
             image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
             if generation_index is not None:
@@ -212,17 +223,21 @@ class RandomGenerationWorker(QObject):
             output_root.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             saved_paths: list[str] = []
+            prompt = ""
             if self.request.wildcard_per_generation:
                 total = max(1, self.request.batch_count * self.request.batch_size)
                 for generation_index in range(total):
+                    if self._cancelled:
+                        break
                     batch_paths, prompt = self._generate_and_save_batch(
                         output_root, stamp, batch_size=1, batch_count=1, generation_index=generation_index
                     )
                     saved_paths.extend(batch_paths)
             else:
-                saved_paths, prompt = self._generate_and_save_batch(
-                    output_root, stamp, batch_size=self.request.batch_size, batch_count=self.request.batch_count
-                )
+                if not self._cancelled:
+                    saved_paths, prompt = self._generate_and_save_batch(
+                        output_root, stamp, batch_size=self.request.batch_size, batch_count=self.request.batch_count
+                    )
             self.finished.emit(saved_paths, prompt)
         except Exception as exc:
             self.failed.emit(friendly_api_error(exc, self.settings))
@@ -236,10 +251,25 @@ class RandomGenerationWorker(QObject):
         wildcard_source: str,
         payload: dict[str, object],
         api_data: dict[str, object],
+        image_index: int = 0,
     ) -> tuple[str, dict[str, str]]:
-        if isinstance(api_data.get("parameters"), str) and api_data["parameters"].strip():
+        parameters_text = ""
+        # Forge/A1111 の /sdapi/v1/txt2img は実シード入りの生成情報を info JSON の infotexts[i] に返す
+        raw_info = api_data.get("info")
+        if isinstance(raw_info, str) and raw_info.strip():
+            try:
+                parsed_info = json.loads(raw_info)
+                if isinstance(parsed_info, dict):
+                    infotexts = parsed_info.get("infotexts")
+                    if isinstance(infotexts, list) and 0 <= image_index < len(infotexts):
+                        candidate = str(infotexts[image_index] or "").strip()
+                        if candidate:
+                            parameters_text = candidate
+            except Exception:
+                pass
+        if not parameters_text and isinstance(api_data.get("parameters"), str) and api_data["parameters"].strip():
             parameters_text = str(api_data["parameters"]).strip()
-        else:
+        if not parameters_text:
             parameters_text = "\n".join(
                 [
                     prompt,
@@ -255,7 +285,7 @@ class RandomGenerationWorker(QObject):
                         width=payload.get("width", ""),
                         height=payload.get("height", ""),
                         batch_size=payload.get("batch_size", ""),
-                        batch_count=payload.get("n_iter", ""),
+                        batch_count=payload.get("n_iter", payload.get("batch_count", "")),
                     ),
                 ]
             )
@@ -336,10 +366,22 @@ class UnmadeWildcardScanWorker(QObject):
     finished = Signal(list)
     failed = Signal(str)
 
-    def __init__(self, lora_root: str, haystack: str):
+    def __init__(self, lora_root: str, haystack: str | set[str], *, known_keys: set[str] | None = None):
         super().__init__()
         self.lora_root = lora_root
-        self.haystack = haystack
+        if known_keys is not None:
+            self.known_keys: set[str] | None = {lora_name_key(k) for k in known_keys if lora_name_key(k)}
+            self.haystack = ""
+        elif isinstance(haystack, set):
+            self.known_keys = {lora_name_key(k) for k in haystack if lora_name_key(k)}
+            self.haystack = ""
+        else:
+            self.known_keys = None
+            self.haystack = str(haystack or "").lower()
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
 
     @staticmethod
     def _find_lora_preview(directory: Path, stem: str) -> Path | None:
@@ -348,6 +390,28 @@ class UnmadeWildcardScanWorker(QObject):
             if candidate.exists():
                 return candidate
         return None
+
+    @staticmethod
+    def _load_sidecar_json(path: Path) -> dict:
+        if not path.exists():
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            log.debug("Failed to load sidecar json: %s", path, exc_info=True)
+            return {}
+
+    def _is_already_made(self, stem: str) -> bool:
+        key = lora_name_key(stem)
+        if not key:
+            return False
+        if self.known_keys is not None:
+            return key in self.known_keys
+        if not self.haystack:
+            return False
+        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(key)}(?![a-z0-9_])", self.haystack))
 
     @Slot()
     def run(self) -> None:
@@ -359,30 +423,31 @@ class UnmadeWildcardScanWorker(QObject):
 
             results = []
             for safetensors in lora_root.rglob("*.safetensors"):
+                if self._cancelled:
+                    break
                 stem = safetensors.stem
-                cm_info = safetensors.parent / f"{stem}.cm-info.json"
-                if not cm_info.exists():
-                    continue
-
-                if stem.lower() in self.haystack:
+                if self._is_already_made(stem):
                     continue
 
                 preview = self._find_lora_preview(safetensors.parent, stem)
+                cm_data = self._load_sidecar_json(safetensors.parent / f"{stem}.cm-info.json")
+                civitai_data = {} if cm_data else self._load_sidecar_json(safetensors.parent / f"{stem}.civitai.info")
 
-                try:
-                    with open(cm_info, "r", encoding="utf-8") as f:
-                        cm_data = json.load(f)
-                except Exception:
-                    log.debug("Failed to load cm-info: %s", cm_info, exc_info=True)
-                    continue
+                raw_words = cm_data.get("TrainedWords")
+                if raw_words is None:
+                    raw_words = civitai_data.get("trainedWords")
+                trained_words = [str(w) for w in raw_words if w] if isinstance(raw_words, list) else []
+
+                model_name = str(cm_data.get("ModelName") or civitai_data.get("model", {}).get("name", "") if isinstance(civitai_data.get("model"), dict) else (cm_data.get("ModelName") or ""))
+                base_model = str(cm_data.get("BaseModel") or civitai_data.get("baseModel") or "Unknown")
 
                 results.append({
                     "path": str(safetensors),
                     "name": stem,
                     "preview": str(preview) if preview else None,
-                    "trained_words": cm_data.get("TrainedWords", []),
-                    "model_name": cm_data.get("ModelName", ""),
-                    "base_model": str(cm_data.get("BaseModel", "") or "Unknown"),
+                    "trained_words": trained_words,
+                    "model_name": model_name,
+                    "base_model": base_model,
                 })
 
             self.finished.emit(results)
@@ -393,6 +458,7 @@ class UnmadeWildcardScanWorker(QObject):
 class ApiMonitorWorker(QThread):
     state_changed = Signal(str)
     POLL_INTERVAL_MS = 5000
+    MONITOR_TIMEOUT_SEC = 5
 
     def __init__(self, api: ThumbnailApiClient, get_settings, parent=None):
         super().__init__(parent)
@@ -407,16 +473,23 @@ class ApiMonitorWorker(QThread):
         last_state = None
         while self._running:
             settings = self._get_settings()
+            probe_timeout = max(1.0, min(float(getattr(settings, "api_timeout_sec", 5) or 5), float(self.MONITOR_TIMEOUT_SEC)))
             try:
-                self.api.test_connection(settings)
+                self.api.test_connection(settings, timeout=probe_timeout)
+                if not self._running:
+                    break
                 try:
                     generating = self.api.is_generating(settings)
                 except Exception:
                     log.debug("Failed to check generation state", exc_info=True)
                     generating = False
+                if not self._running:
+                    break
                 self.state_changed.emit("generating" if generating else "connected")
                 last_state = "connected"
             except Exception:
+                if not self._running:
+                    break
                 if last_state != "off":
                     log.warning("API connection check failed; monitor is now offline")
                 self.state_changed.emit("off")
@@ -459,24 +532,25 @@ class MissingThumbnailBatchWorker(QObject):
         remaining: list[WildcardEntry] = list(self.entries)
         worker_settings = _copy.copy(self.settings)
         worker_settings.thumbnail_random_wildcard = self.use_random_wildcard
+        repo = WildcardRepository(self.db_path)
         for index, entry in enumerate(self.entries):
             if self._cancelled:
                 # C7: 開始前のチェックで止まった1件も含めて未着手分を残す
                 remaining = list(self.entries[index:])
                 break
-            remaining = list(self.entries[index + 1:])
             self.progress.emit(index + 1, total, entry.name)
             try:
                 self.api.generate_thumbnail(worker_settings, entry, self.lora_weight_names)
-                repo = WildcardRepository(self.db_path)
-                refreshed = repo.refresh_entry(self.settings, Path(entry.abs_path))
+                refreshed = repo.refresh_entry(worker_settings, Path(entry.abs_path))
                 done += 1
+                remaining = list(self.entries[index + 1:])
                 self.item_finished.emit(refreshed)
             except Exception as exc:
-                self.item_failed.emit(entry.abs_path, friendly_api_error(exc, self.settings))
+                remaining = list(self.entries[index + 1:])
+                self.item_failed.emit(entry.abs_path, friendly_api_error(exc, worker_settings))
         else:
             remaining = []
-        if self._cancelled:
+        if self._cancelled and remaining:
             self.cancelled.emit(remaining)
         else:
             self.finished.emit(done, total)
