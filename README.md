@@ -76,6 +76,16 @@ Wildcard Deck keeps a growing collection of `.txt` wildcard files organized, sea
 - Works with LoRA-text-loading workflows (e.g. `ComfyUI-Lora-Manager` `LoRA Text Loader`); displays a notice if a workflow does not auto-load `<lora:...>` tags
 - For workflows with nested subgraphs or custom JS-driven widgets, using ComfyUI's **Export (API)** JSON format is recommended
 
+#### Recommended ComfyUI Workflow
+
+![Recommended ComfyUI workflow](docs/images/comfyui_recommended_workflow.jpg)
+
+A ready-to-use template is included at [`docs/workflows/wildcard_deck_comfyui_recommended.json`](docs/workflows/wildcard_deck_comfyui_recommended.json).
+
+- Auto-loads `<lora:...>` tags directly from prompts sent by Wildcard Deck (including weight-omitted `<lora:name>` syntax), strips LoRA tags before CLIP encoding, provides a visual resolution selector, and embeds A1111-compatible PNG metadata.
+- Required custom nodes: `ComfyUI-Lora-Manager`, `rgthree-comfy`, `ComfyUI-Resolution-Master`.
+- Replace the example Anima UNET / CLIP / VAE / Turbo LoRA filenames with your own models (or swap the loaders for SDXL / Flux).
+
 ### sd-webui API Integration
 
 - Works with AUTOMATIC1111, Forge, and StabilityMatrix sd-webui-compatible APIs (`/sdapi/v1/txt2img`)
@@ -183,6 +193,7 @@ Browsing, searching, editing, composing, and assigning existing images as thumbn
 | `wildcard_deck/i18n/*.json` | English / Korean / Chinese translation catalogs |
 | `wildcard_deck/ui_utils.py` | File-manager helpers and shared context menus |
 | `wildcard_deck/logging_setup.py` | Rotating file logging setup |
+| `docs/workflows/wildcard_deck_comfyui_recommended.json` | Recommended ComfyUI workflow template |
 | `tests/` | Automated unit and offscreen GUI tests |
 
 ## Running Tests

@@ -1,0 +1,875 @@
+{
+  "last_node_id": 14,
+  "last_link_id": 15,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [
+        -900,
+        -340
+      ],
+      "size": [
+        315,
+        82
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "anima_baseV10.safetensors",
+        "default"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [
+        -900,
+        -200
+      ],
+      "size": [
+        315,
+        106
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            3,
+            4
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen_3_06b_base.safetensors",
+        "stable_diffusion",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [
+        -900,
+        -40
+      ],
+      "size": [
+        315,
+        58
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            9
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "qwen_image_vae.safetensors"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "Power Lora Loader (rgthree)",
+      "pos": [
+        -540,
+        -340
+      ],
+      "size": [
+        360,
+        220
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 1
+        },
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            2
+          ],
+          "shape": 3
+        },
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": null,
+          "shape": 3
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "Power Lora Loader (rgthree)"
+      },
+      "widgets_values": [
+        {},
+        {
+          "type": "PowerLoraLoaderHeaderWidget"
+        },
+        {
+          "on": true,
+          "lora": "anima\\anima-turbo-lora-v0.2.safetensors",
+          "strength": 1.0,
+          "strengthTwo": null
+        },
+        {},
+        ""
+      ],
+      "title": "常時ON LoRA (Turbo等)"
+    },
+    {
+      "id": 5,
+      "type": "ResolutionMaster",
+      "pos": [
+        -540,
+        -60
+      ],
+      "size": [
+        400,
+        520
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "input_image",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "width",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "rescale_factor",
+          "type": "FLOAT",
+          "links": null
+        },
+        {
+          "name": "batch_size",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "name": "latent",
+          "type": "LATENT",
+          "links": [
+            7
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ResolutionMaster",
+        "mode": "Manual",
+        "valueX": 1344,
+        "valueY": 768,
+        "batch_size": 1,
+        "canvas_min_x": 0,
+        "canvas_max_x": 2048,
+        "canvas_step_x": 64,
+        "canvas_min_y": 0,
+        "canvas_max_y": 2048,
+        "canvas_step_y": 64,
+        "canvas_decimals_x": 0,
+        "canvas_decimals_y": 0,
+        "canvas_snap": true,
+        "canvas_dots": true,
+        "canvas_frame": true,
+        "action_slider_snap_min": 16,
+        "action_slider_snap_max": 256,
+        "action_slider_snap_step": 16,
+        "scaling_slider_min": 0.1,
+        "scaling_slider_max": 4,
+        "scaling_slider_step": 0.1,
+        "megapixels_slider_min": 0.5,
+        "megapixels_slider_max": 6,
+        "megapixels_slider_step": 0.1,
+        "snapValue": 64,
+        "upscaleValue": 1,
+        "targetResolution": 1080,
+        "targetMegapixels": 1.0,
+        "rescaleMode": "resolution",
+        "rescaleValue": 1.0,
+        "preserveScalingRatio": false,
+        "autoDetect": false,
+        "autoDetectSource": "backend",
+        "autoDetectWidth": 1024,
+        "autoDetectHeight": 1024,
+        "autoDetectPresetsJSON": "{\"__resolutionMasterConfigVersion\":1,\"__resolutionMasterProfile\":{\"strategy\":\"closest_aspect\",\"options\":{}},\"__resolutionMasterPresets\":{\"正方形 1:1 (1024x1024)\":{\"width\":1024,\"height\":1024,\"isCustom\":true,\"isHidden\":false},\"横長 16:9 (1344x768)\":{\"width\":1344,\"height\":768,\"isCustom\":true,\"isHidden\":false},\"縦長 9:16 (768x1344)\":{\"width\":768,\"height\":1344,\"isCustom\":true,\"isHidden\":false},\"横長 4:3 (1152x896)\":{\"width\":1152,\"height\":896,\"isCustom\":true,\"isHidden\":false},\"縦長 3:4 (896x1152)\":{\"width\":896,\"height\":1152,\"isCustom\":true,\"isHidden\":false},\"横長 3:2 (1216x832)\":{\"width\":1216,\"height\":832,\"isCustom\":true,\"isHidden\":false},\"縦長 2:3 (832x1216)\":{\"width\":832,\"height\":1216,\"isCustom\":true,\"isHidden\":false},\"超横長 21:9 (1536x640)\":{\"width\":1536,\"height\":640,\"isCustom\":true,\"isHidden\":false},\"超縦長 9:21 (640x1536)\":{\"width\":640,\"height\":1536,\"isCustom\":true,\"isHidden\":false}}}",
+        "autoFitOnChange": false,
+        "autoResizeOnChange": false,
+        "autoSnapOnChange": false,
+        "smartFit": false,
+        "selectedCategory": "日本語 (縦長・横長)",
+        "selectedPreset": "横長 16:9 (1344x768)",
+        "useCustomCalc": false,
+        "showCalcInfo": false,
+        "manual_slider_min_w": 64,
+        "manual_slider_max_w": 2048,
+        "manual_slider_step_w": 64,
+        "manual_slider_min_h": 64,
+        "manual_slider_max_h": 2048,
+        "manual_slider_step_h": 64,
+        "section_actions_collapsed": false,
+        "section_presets_collapsed": false,
+        "section_scaling_collapsed": true,
+        "section_autoDetect_collapsed": true,
+        "section_extraControls_collapsed": true,
+        "preferred_compact_height": 520,
+        "preferred_expanded_height": 520,
+        "dropdown_resolution_expanded": false,
+        "dropdown_category_expanded": false,
+        "dropdown_preset_expanded": false,
+        "preset_selector_mode": "visual",
+        "customPresetsJSON": "{\"customPresets\":{\"日本語 (縦長・横長)\":{\"正方形 1:1 (1024x1024)\":{\"width\":1024,\"height\":1024},\"横長 16:9 (1344x768)\":{\"width\":1344,\"height\":768},\"縦長 9:16 (768x1344)\":{\"width\":768,\"height\":1344},\"横長 4:3 (1152x896)\":{\"width\":1152,\"height\":896},\"縦長 3:4 (896x1152)\":{\"width\":896,\"height\":1152},\"横長 3:2 (1216x832)\":{\"width\":1216,\"height\":832},\"縦長 2:3 (832x1216)\":{\"width\":832,\"height\":1216},\"超横長 21:9 (1536x640)\":{\"width\":1536,\"height\":640},\"超縦長 9:21 (640x1536)\":{\"width\":640,\"height\":1536}}},\"hiddenBuiltInPresets\":{}}"
+      },
+      "widgets_values": [
+        "Manual",
+        "latent_4x8",
+        1344,
+        768,
+        false,
+        "backend",
+        1024,
+        1024,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        "日本語 (縦長・横長)",
+        64,
+        1.0,
+        1080,
+        1.0,
+        "{\"__resolutionMasterConfigVersion\":1,\"__resolutionMasterProfile\":{\"strategy\":\"closest_aspect\",\"options\":{}},\"__resolutionMasterPresets\":{\"正方形 1:1 (1024x1024)\":{\"width\":1024,\"height\":1024,\"isCustom\":true,\"isHidden\":false},\"横長 16:9 (1344x768)\":{\"width\":1344,\"height\":768,\"isCustom\":true,\"isHidden\":false},\"縦長 9:16 (768x1344)\":{\"width\":768,\"height\":1344,\"isCustom\":true,\"isHidden\":false},\"横長 4:3 (1152x896)\":{\"width\":1152,\"height\":896,\"isCustom\":true,\"isHidden\":false},\"縦長 3:4 (896x1152)\":{\"width\":896,\"height\":1152,\"isCustom\":true,\"isHidden\":false},\"横長 3:2 (1216x832)\":{\"width\":1216,\"height\":832,\"isCustom\":true,\"isHidden\":false},\"縦長 2:3 (832x1216)\":{\"width\":832,\"height\":1216,\"isCustom\":true,\"isHidden\":false},\"超横長 21:9 (1536x640)\":{\"width\":1536,\"height\":640,\"isCustom\":true,\"isHidden\":false},\"超縦長 9:21 (640x1536)\":{\"width\":640,\"height\":1536,\"isCustom\":true,\"isHidden\":false}}}",
+        "resolution",
+        1.0,
+        1
+      ],
+      "title": "画像サイズ (縦長・横長ビジュアル選択)"
+    },
+    {
+      "id": 6,
+      "type": "Text (LoraManager)",
+      "pos": [
+        -100,
+        -340
+      ],
+      "size": [
+        420,
+        240
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            11
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "Text (LoraManager)",
+        "__lm_widget_ids": [
+          "__lm_autocomplete_meta_text",
+          "text"
+        ]
+      },
+      "widgets_values": [
+        {
+          "version": 1,
+          "textWidgetName": "text"
+        },
+        ""
+      ],
+      "title": "Positive (<lora:...>貼付OK / Wildcard Deck送信先)"
+    },
+    {
+      "id": 11,
+      "type": "RegexReplace",
+      "pos": [
+        -100,
+        -60
+      ],
+      "size": [
+        320,
+        100
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "string",
+          "type": "STRING",
+          "widget": {
+            "name": "string"
+          },
+          "link": 11
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            12,
+            13
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "RegexReplace"
+      },
+      "widgets_values": [
+        "",
+        "<lora:([^:>]+)>",
+        "<lora:\\1:1>",
+        true,
+        false,
+        false,
+        0
+      ],
+      "title": "LoRA強度補完 (<lora:name>→:1)"
+    },
+    {
+      "id": 12,
+      "type": "LoRA Text Loader (LoraManager)",
+      "pos": [
+        360,
+        -340
+      ],
+      "size": [
+        260,
+        110
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 2
+        },
+        {
+          "name": "lora_syntax",
+          "type": "STRING",
+          "link": 12
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            14
+          ]
+        },
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": null
+        },
+        {
+          "name": "trigger_words",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "name": "loaded_loras",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoRA Text Loader (LoraManager)"
+      },
+      "widgets_values": [],
+      "title": "LoRA自動読込 (プロンプトから自動検索)"
+    },
+    {
+      "id": 13,
+      "type": "RegexReplace",
+      "pos": [
+        360,
+        -190
+      ],
+      "size": [
+        260,
+        100
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "string",
+          "type": "STRING",
+          "widget": {
+            "name": "string"
+          },
+          "link": 13
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": [
+            15
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "RegexReplace"
+      },
+      "widgets_values": [
+        "",
+        "<lora:[^>]+>\\s*,?\\s*",
+        "",
+        true,
+        false,
+        false,
+        0
+      ],
+      "title": "CLIP用 (<lora:...>除去)"
+    },
+    {
+      "id": 14,
+      "type": "CLIPTextEncode",
+      "pos": [
+        360,
+        -120
+      ],
+      "size": [
+        260,
+        60
+      ],
+      "flags": {
+        "collapsed": true
+      },
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 3
+        },
+        {
+          "name": "text",
+          "type": "STRING",
+          "widget": {
+            "name": "text"
+          },
+          "link": 15
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            5
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        ""
+      ],
+      "title": "Positive CLIP エンコード"
+    },
+    {
+      "id": 7,
+      "type": "Prompt (LoraManager)",
+      "pos": [
+        -100,
+        10
+      ],
+      "size": [
+        440,
+        140
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 4
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            6
+          ]
+        },
+        {
+          "name": "PROMPT",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "Prompt (LoraManager)",
+        "__lm_widget_ids": [
+          "__lm_autocomplete_meta_text",
+          "text"
+        ]
+      },
+      "widgets_values": [
+        {
+          "version": 1,
+          "textWidgetName": "text"
+        },
+        ""
+      ],
+      "title": "Negative (empty, CFG=1.0)"
+    },
+    {
+      "id": 8,
+      "type": "KSampler",
+      "pos": [
+        670,
+        -340
+      ],
+      "size": [
+        315,
+        262
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 14
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 5
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 6
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 7
+        }
+      ],
+      "outputs": [
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            8
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "KSampler"
+      },
+      "widgets_values": [
+        123456789,
+        "randomize",
+        8,
+        1.0,
+        "euler_ancestral",
+        "simple",
+        1.0
+      ],
+      "title": "KSampler Euler a / Simple / 8 / CFG1.0"
+    },
+    {
+      "id": 9,
+      "type": "VAEDecode",
+      "pos": [
+        1030,
+        -340
+      ],
+      "size": [
+        140,
+        46
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "samples",
+          "type": "LATENT",
+          "link": 8
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 9
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            10
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "VAEDecode"
+      },
+      "widgets_values": []
+    },
+    {
+      "id": 10,
+      "type": "Save Image (LoraManager)",
+      "pos": [
+        1220,
+        -340
+      ],
+      "size": [
+        360,
+        320
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 10
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "Save Image (LoraManager)"
+      },
+      "widgets_values": [
+        "%date:yyyy-MM-dd%/wildcard_deck",
+        "png",
+        false,
+        100,
+        6,
+        0,
+        true,
+        true,
+        true,
+        true,
+        false
+      ],
+      "title": "Save Image (A1111 PNG Metadata)"
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      4,
+      0,
+      "MODEL"
+    ],
+    [
+      2,
+      4,
+      0,
+      12,
+      0,
+      "MODEL"
+    ],
+    [
+      3,
+      2,
+      0,
+      14,
+      0,
+      "CLIP"
+    ],
+    [
+      4,
+      2,
+      0,
+      7,
+      0,
+      "CLIP"
+    ],
+    [
+      5,
+      14,
+      0,
+      8,
+      1,
+      "CONDITIONING"
+    ],
+    [
+      6,
+      7,
+      0,
+      8,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      7,
+      5,
+      4,
+      8,
+      3,
+      "LATENT"
+    ],
+    [
+      8,
+      8,
+      0,
+      9,
+      0,
+      "LATENT"
+    ],
+    [
+      9,
+      3,
+      0,
+      9,
+      1,
+      "VAE"
+    ],
+    [
+      10,
+      9,
+      0,
+      10,
+      0,
+      "IMAGE"
+    ],
+    [
+      11,
+      6,
+      0,
+      11,
+      0,
+      "STRING"
+    ],
+    [
+      12,
+      11,
+      0,
+      12,
+      1,
+      "STRING"
+    ],
+    [
+      13,
+      11,
+      0,
+      13,
+      0,
+      "STRING"
+    ],
+    [
+      14,
+      12,
+      0,
+      8,
+      0,
+      "MODEL"
+    ],
+    [
+      15,
+      13,
+      0,
+      14,
+      1,
+      "STRING"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "forge_neo_ref_png": "Z:\\StabilityMatrix\\Images\\Text2Img\\2027-01-01\\00340-2949558264.png",
+    "note": "Anima built-in shift=3.0 (supported_models.Anima sampling_settings); Forge Shift:3 matches. CLIP type stable_diffusion auto-detects QWEN3_06B -> anima TE (comfy/sd.py detect_te_model)."
+  },
+  "version": 0.4
+}

@@ -69,6 +69,16 @@ Stable Diffusion のワイルドカードを一元管理するデスクトップ
 - `ComfyUI-Lora-Manager` の `LoRA Text Loader` 等のテキスト読込ノードがあれば `<lora:...>` タグを自動反映（非対応ワークフローの場合は送信通知に注意書きを表示）
 - 入れ子サブグラフや独自 JS 制御ノードを含むワークフローでは、ComfyUI の **Export (API)** 形式 JSON の利用を推奨
 
+#### 推奨 ComfyUI ワークフロー
+
+![推奨 ComfyUI ワークフロー](docs/images/comfyui_recommended_workflow.jpg)
+
+すぐに使えるテンプレートを [`docs/workflows/wildcard_deck_comfyui_recommended.json`](docs/workflows/wildcard_deck_comfyui_recommended.json) に同梱しています。
+
+- Wildcard Deck から送信されたプロンプト内の `<lora:...>` タグ（強度省略の `<lora:name>` も含む）を自動読込し、CLIP エンコード前にタグを除去した上で、ビジュアル解像度選択と A1111 互換 PNG メタデータ保存を行います。
+- 必要なカスタムノード: `ComfyUI-Lora-Manager`、`rgthree-comfy`、`ComfyUI-Resolution-Master`
+- サンプルの Anima 系 UNET / CLIP / VAE / Turbo LoRA のファイル名は、ご自身の環境のモデルに置き換えてご使用ください（SDXL / Flux の場合はローダーを差し替え）。
+
 ### sd-webui API 連携
 - AUTOMATIC1111 / Forge / StabilityMatrix 等の sd-webui 互換 API（`/sdapi/v1/txt2img`）に対応
 - 接続テスト（JSON 応答検証）、チェックポイント一覧取得、API ステータス監視、ADetailer 対応
@@ -173,6 +183,7 @@ Windows では `run_wildcard_deck.bat` をダブルクリックするとコン�
 | `wildcard_deck/i18n/*.json` | 英語・韓国語・中国語の翻訳カタログ |
 | `wildcard_deck/ui_utils.py` | ファイルマネージャー連携・共通コンテキストメニュー |
 | `wildcard_deck/logging_setup.py` | ローテーションログ設定 |
+| `docs/workflows/wildcard_deck_comfyui_recommended.json` | 推奨 ComfyUI ワークフローテンプレート |
 | `tests/` | 自動テスト（単体・オフスクリーン GUI テスト） |
 
 ## テストの実行

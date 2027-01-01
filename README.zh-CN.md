@@ -75,6 +75,16 @@ Wildcard Deck 让不断增长的 `.txt` 通配符文件保持有序、可搜索�
 - 支持含 LoRA 文本加载节点的工作流（如 `ComfyUI-Lora-Manager` 的 `LoRA Text Loader`）；若工作流不支持自动解析 `<lora:...>` 标签，会在通知中提示
 - 包含嵌套子图或特殊 JS 控件的工作流建议使用 ComfyUI 的 **Export (API)** 格式 JSON
 
+#### 推荐 ComfyUI 工作流
+
+![推荐 ComfyUI 工作流](docs/images/comfyui_recommended_workflow.jpg)
+
+仓库内附有可直接使用的模板：[`docs/workflows/wildcard_deck_comfyui_recommended.json`](docs/workflows/wildcard_deck_comfyui_recommended.json)。
+
+- 可直接从 Wildcard Deck 发送的提示词中自动加载 `<lora:...>` 标签（包括省略权重的 `<lora:name>`），在 CLIP 编码前自动移除 LoRA 标签，并提供可视化分辨率选择与 A1111 兼容 PNG 元数据写入。
+- 所需自定义节点：`ComfyUI-Lora-Manager`、`rgthree-comfy`、`ComfyUI-Resolution-Master`。
+- 请将示例中的 Anima UNET / CLIP / VAE / Turbo LoRA 文件名替换为本地模型（SDXL / Flux 可替换为对应加载器）。
+
 ### sd-webui API 集成
 
 - 兼容 AUTOMATIC1111、Forge 与 StabilityMatrix 的 sd-webui API（`/sdapi/v1/txt2img`）
@@ -182,6 +192,7 @@ python app.py
 | `wildcard_deck/i18n/*.json` | 英 / 韩 / 中翻译目录 |
 | `wildcard_deck/ui_utils.py` | 文件管理器辅助与共享右键菜单 |
 | `wildcard_deck/logging_setup.py` | 轮转日志设置 |
+| `docs/workflows/wildcard_deck_comfyui_recommended.json` | 推荐 ComfyUI 工作流模板 |
 | `tests/` | 自动化单元与离屏 GUI 测试 |
 
 ## 运行测试

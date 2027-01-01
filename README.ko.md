@@ -75,6 +75,16 @@ Wildcard Deck은 늘어나는 `.txt` 와일드카드 파일을 정리·검색·�
 - LoRA 텍스트 로더(`ComfyUI-Lora-Manager`의 `LoRA Text Loader` 등)가 있는 워크플로에서 `<lora:...>` 자동 반영(미지원 시 알림에 안내 표시)
 - 중첩 서브그래프나 특수 JS 노드를 쓰는 워크플로는 ComfyUI의 **Export (API)** 형식 JSON 사용을 권장
 
+#### 권장 ComfyUI 워크플로
+
+![권장 ComfyUI 워크플로](docs/images/comfyui_recommended_workflow.jpg)
+
+바로 사용할 수 있는 템플릿을 [`docs/workflows/wildcard_deck_comfyui_recommended.json`](docs/workflows/wildcard_deck_comfyui_recommended.json)에 포함했습니다.
+
+- Wildcard Deck에서 전송된 프롬프트의 `<lora:...>` 태그(가중치 생략 `<lora:name>` 포함)를 자동 로드하고, CLIP 인코딩 전에 태그를 제거하며, 시각적 해상도 선택 및 A1111 호환 PNG 메타데이터 저장을 지원합니다.
+- 필요한 커스텀 노드: `ComfyUI-Lora-Manager`, `rgthree-comfy`, `ComfyUI-Resolution-Master`.
+- 예시로 들어 있는 Anima UNET / CLIP / VAE / Turbo LoRA 파일명은 사용 환경의 모델로 교체하세요(SDXL / Flux는 로더를 교체해 사용).
+
 ### sd-webui API 연동
 
 - AUTOMATIC1111, Forge, StabilityMatrix 등 sd-webui 호환 API(`/sdapi/v1/txt2img`) 지원
@@ -182,6 +192,7 @@ Windows에서는 `run_wildcard_deck.bat`를 더블클릭해 콘솔 창 없이 �
 | `wildcard_deck/i18n/*.json` | 영어 / 한국어 / 중국어 번역 카탈로그 |
 | `wildcard_deck/ui_utils.py` | 파일 관리자 헬퍼와 공용 컨텍스트 메뉴 |
 | `wildcard_deck/logging_setup.py` | 로테이션 로깅 설정 |
+| `docs/workflows/wildcard_deck_comfyui_recommended.json` | 권장 ComfyUI 워크플로 템플릿 |
 | `tests/` | 자동 단위 및 오프스크린 GUI 테스트 |
 
 ## 테스트 실행
