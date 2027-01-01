@@ -394,7 +394,7 @@ class SettingsDialog(QDialog):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(UI_SECTION_SPACING)
         line_edit = QLineEdit(value)
-        line_edit.setPlaceholderText("forge_neo_turbo_compare.json などのパス")
+        line_edit.setPlaceholderText("workflow.json / workflow_api.json のパス")
         self._style_line_field(line_edit)
         button = QPushButton("参照...")
         button.setFixedHeight(UI_BUTTON_OUTER_HEIGHT)

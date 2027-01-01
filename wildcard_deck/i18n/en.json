@@ -512,5 +512,9 @@
   "履歴をクリア": "Clear history",
   "履歴なし": "No history",
   "検索オプションをリセット": "Reset search options",
-  "正規表現エラー: {error}": "Regex error: {error}"
+  "正規表現エラー: {error}": "Regex error: {error}",
+  "ComfyUIへ送信": "Send to ComfyUI",
+  "送信中...": "Sending...",
+  "ComfyUI URL": "ComfyUI URL",
+  "ComfyUIワークフロー": "ComfyUI Workflow"
 }

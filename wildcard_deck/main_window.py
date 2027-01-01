@@ -420,6 +420,7 @@ class MainWindow(QMainWindow):
         self.lora_base_scan_progress.connect(self._apply_lora_base_model_progress)
         self.lora_lost_scan_done.connect(self._apply_lora_lost_ready)
         self.comfyui_send_done.connect(self._on_comfyui_send_done)
+        self._comfyui_sending: bool = False
         self._startup_load_requested = False
         self._startup_integrity_checked = False
         self._startup_rescan_scheduled = False
@@ -6097,14 +6098,34 @@ class MainWindow(QMainWindow):
             without_btn.hide()
         send_btn = getattr(self, "send_to_comfyui_button", None)
         if send_btn is not None:
-            send_btn.setEnabled(has_entry)
+            send_btn.setEnabled(has_entry and not getattr(self, "_comfyui_sending", False))
+
+    def _set_comfyui_buttons_busy(self, busy: bool) -> None:
+        self._comfyui_sending = busy
+        label = i18n.tr("送信中...") if busy else i18n.tr("ComfyUIへ送信")
+        send_btn = getattr(self, "send_to_comfyui_button", None)
+        if send_btn is not None:
+            send_btn.setText(label)
+            if busy:
+                send_btn.setEnabled(False)
+        compose_btn = getattr(self, "compose_send_to_comfyui_button", None)
+        if compose_btn is not None:
+            compose_btn.setText(label)
+            compose_btn.setEnabled(not busy)
+        if not busy:
+            self._update_copy_buttons_state()
 
     def _on_comfyui_send_done(self, ok: bool, message: str) -> None:
-        self.statusBar().showMessage(message, 6000 if ok else 9000)
-        self.show_toast(message, 4000 if ok else 6000)
+        self._set_comfyui_buttons_busy(False)
+        self.statusBar().showMessage(message, 8000 if ok else 10000)
+        self.show_toast(message, 4500 if ok else 6500)
 
     def _dispatch_to_comfyui(self, prompt_text: str, label: str) -> None:
         import threading
+
+        if getattr(self, "_comfyui_sending", False):
+            self.show_toast("ComfyUI へ送信処理中です", 2500)
+            return
 
         base_url = str(getattr(self.settings, "comfyui_base_url", "") or "").strip()
         wf_path = str(getattr(self.settings, "comfyui_workflow_path", "") or "").strip()
@@ -6119,11 +6140,16 @@ class MainWindow(QMainWindow):
             self.show_toast(msg, 4000)
             return
 
-        self.statusBar().showMessage(f"ComfyUI へ送信中... ({label})", 3000)
+        self._set_comfyui_buttons_busy(True)
+        sending_msg = f"ComfyUI へ送信中... ({label})"
+        self.statusBar().showMessage(sending_msg, 5000)
+        self.show_toast(sending_msg, 2500)
 
         def _worker() -> None:
             try:
-                res = send_prompt_to_comfyui(base_url, wf_path, prompt_text)
+                res = send_prompt_to_comfyui(
+                    base_url, wf_path, prompt_text, randomize_seed=True
+                )
                 lora_count = res.get("lora_count", 0)
                 seed = res.get("seed")
                 parts = [f"ComfyUI キュー追加完了 ({label})"]
@@ -6131,6 +6157,8 @@ class MainWindow(QMainWindow):
                     parts.append(f"LoRA {lora_count}件")
                 if seed is not None:
                     parts.append(f"Seed: {seed}")
+                if lora_count > 0 and not res.get("supports_lora_tags", True):
+                    parts.append("※LoRA自動読込未対応WF")
                 self.comfyui_send_done.emit(True, " / ".join(parts))
             except Exception as exc:
                 self.comfyui_send_done.emit(False, f"ComfyUI 送信失敗: {exc}")
