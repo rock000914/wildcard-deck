@@ -91,6 +91,9 @@ class SettingsDialog(QDialog):
         self.api_test_button.clicked.connect(self._test_api_connection)
         self.api_test_button.setFixedHeight(UI_BUTTON_OUTER_HEIGHT)
         self.api_timeout_sec = QLineEdit(str(settings.api_timeout_sec))
+        self.comfyui_base_url = QLineEdit(settings.comfyui_base_url)
+        self.comfyui_base_url.setPlaceholderText("http://127.0.0.1:8171")
+        self.comfyui_workflow_path = self._file_path_row(settings.comfyui_workflow_path)
         self.generation_start_command = QLineEdit(settings.generation_start_command)
         self.generation_start_command.setPlaceholderText("空欄なら自動起動しません")
         self.generation_start_command.setToolTip(
@@ -131,6 +134,7 @@ class SettingsDialog(QDialog):
         for widget in (
             self.api_base_url,
             self.api_timeout_sec,
+            self.comfyui_base_url,
             self.generation_width,
             self.generation_height,
             self.generation_steps,
@@ -184,6 +188,8 @@ class SettingsDialog(QDialog):
         api_url_layout.addWidget(self.api_test_button, 0)
         common_form.addRow("APIベースURL", api_url_row)
         common_form.addRow("APIタイムアウト", self.api_timeout_sec)
+        common_form.addRow("ComfyUI URL", self.comfyui_base_url)
+        common_form.addRow("ComfyUIワークフロー", self.comfyui_workflow_path["widget"])
         common_form.addRow("生成サービス起動コマンド", self.generation_start_command)
         common_form.addRow("起動時の作業フォルダ", self.generation_start_working_dir)
         common_form.addRow("起動引数", self.generation_start_arguments)
@@ -304,6 +310,8 @@ class SettingsDialog(QDialog):
 
         _setup_japanese_context_menu(self.api_base_url)
         _setup_japanese_context_menu(self.api_timeout_sec)
+        _setup_japanese_context_menu(self.comfyui_base_url)
+        _setup_japanese_context_menu(self.comfyui_workflow_path["line_edit"])
         _setup_japanese_context_menu(self.generation_start_command)
         _setup_japanese_context_menu(self.generation_start_working_dir)
         _setup_japanese_context_menu(self.generation_start_arguments)
@@ -377,6 +385,31 @@ class SettingsDialog(QDialog):
 
     def _pick_directory(self, line_edit: QLineEdit) -> None:
         selected = QFileDialog.getExistingDirectory(self, "フォルダ選択", line_edit.text())
+        if selected:
+            line_edit.setText(selected)
+
+    def _file_path_row(self, value: str) -> dict[str, object]:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(UI_SECTION_SPACING)
+        line_edit = QLineEdit(value)
+        line_edit.setPlaceholderText("forge_neo_turbo_compare.json などのパス")
+        self._style_line_field(line_edit)
+        button = QPushButton("参照...")
+        button.setFixedHeight(UI_BUTTON_OUTER_HEIGHT)
+        button.clicked.connect(lambda: self._pick_json_file(line_edit))
+        layout.addWidget(line_edit)
+        layout.addWidget(button)
+        return {"widget": row, "line_edit": line_edit}
+
+    def _pick_json_file(self, line_edit: QLineEdit) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "ComfyUIワークフローJSON選択",
+            line_edit.text(),
+            "JSON Files (*.json);;All Files (*)",
+        )
         if selected:
             line_edit.setText(selected)
 
@@ -480,6 +513,8 @@ class SettingsDialog(QDialog):
             ui_language=str(self.ui_language.currentData() or base_settings.ui_language),
             api_base_url=self.api_base_url.text().strip(),
             api_timeout_sec=api_timeout,
+            comfyui_base_url=self.comfyui_base_url.text().strip(),
+            comfyui_workflow_path=self.comfyui_workflow_path["line_edit"].text().strip(),
             generation_start_command=self.generation_start_command.text().strip(),
             generation_start_working_dir=self.generation_start_working_dir.text().strip(),
             generation_start_arguments=self.generation_start_arguments.text().strip(),

@@ -43,6 +43,7 @@ from .repository import (
     safe_replace,
     thumbnail_backup_destination,
 )
+from .search_query import compile_simple_text_query
 from .single_thumbnail_worker import SingleThumbnailWorker
 from .tag_editor import FlowLayout, TagEditorWidget
 from .thumbnail_model import lora_name_key
@@ -561,14 +562,15 @@ class UnmadeLoraGridWidget(QWidget):
             self._status_label.setText(i18n.tr("未作成LoRA: {count}件").format(count=shown_count))
 
     def _apply_filter(self, *_):
-        q = self._search.text().strip().lower() if hasattr(self, "_search") else ""
+        raw_q = self._search.text() if hasattr(self, "_search") else ""
+        compiled = compile_simple_text_query(raw_q)
         model_filter = ""
         if hasattr(self, "_model_combo"):
             model_filter = (self._model_combo.currentData() or "").strip().lower()
         filtered: list[dict] = []
         for item in self._all_items:
-            name = str(item.get("name", "")).lower()
-            if q and q not in name:
+            name = str(item.get("name", ""))
+            if not compiled.is_empty and not compiled.matches(name):
                 continue
             if model_filter:
                 bm = str(item.get("base_model", "") or "Unknown").strip().lower()

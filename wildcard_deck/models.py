@@ -14,6 +14,8 @@ class AppSettings:
     ui_language: str = "ja"
     api_base_url: str = "http://127.0.0.1:7860"
     api_timeout_sec: int = 120
+    comfyui_base_url: str = "http://127.0.0.1:8171"
+    comfyui_workflow_path: str = ""
     generation_start_command: str = ""
     generation_start_working_dir: str = ""
     generation_start_arguments: str = ""

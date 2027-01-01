@@ -70,6 +70,7 @@ from PySide6.QtWidgets import (
 )
 
 from .api import ThumbnailApiClient
+from .comfyui_client import send_prompt_to_comfyui
 from .config import SettingsStore, UIStateStore
 from .icons import icon_folder, icon_home, icon_lora, icon_new_card, icon_panel, icon_random, icon_settings, icon_star, icon_text_size
 from . import theme
@@ -111,6 +112,12 @@ from .prompt_modifier import (
     EXPRESSION_PRESET_MAP,
     ModifyResult,
     apply_modifiers,
+    is_natural_sentence_line,
+)
+from .search_query import (
+    SearchOptions,
+    compile_search_query,
+    compile_simple_text_query,
 )
 from .slot_composer import (
     ComposeResult,
@@ -325,6 +332,8 @@ class MainWindow(QMainWindow):
     lora_base_scan_progress = Signal(object)
     # 名前走査直後（約0.1〜0.2秒）に確定したLOST集合を最速で返す
     lora_lost_scan_done = Signal(object)
+    # ComfyUI キュー送信結果（別スレッド -> メインスレッド通知）
+    comfyui_send_done = Signal(bool, str)
 
     def __init__(self, app_dir: Path):
         super().__init__()
@@ -346,6 +355,9 @@ class MainWindow(QMainWindow):
         self.current_folder_prefix = self.settings.last_folder
         self.entry_by_path: dict[str, WildcardEntry] = {}
         self.search_cache: dict[str, str] = {}
+        self.search_options = SearchOptions()
+        self._natural_sentence_cache: dict[str, bool] = {}
+        self._search_regex_error: str = ""
         self.toast_popup: ToastPopup | None = None
         self.is_edit_mode = False
         self._is_content_loading = False
@@ -407,6 +419,7 @@ class MainWindow(QMainWindow):
         self.lora_base_scan_done.connect(self._apply_lora_base_model_result)
         self.lora_base_scan_progress.connect(self._apply_lora_base_model_progress)
         self.lora_lost_scan_done.connect(self._apply_lora_lost_ready)
+        self.comfyui_send_done.connect(self._on_comfyui_send_done)
         self._startup_load_requested = False
         self._startup_integrity_checked = False
         self._startup_rescan_scheduled = False
@@ -572,7 +585,17 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(UI_SECTION_SPACING)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("検索: ファイル名 / 本文 / カスタムタグ / lora:名前")
+        self.search_edit.setPlaceholderText(i18n.tr("検索（& / スペース: AND、|: OR、-語: 除外、lora:名前）"))
+        self.search_edit.setToolTip(
+            i18n.tr(
+                "AND検索: & / ＆ / スペース / 大文字 AND\n"
+                "OR検索: | / ｜ / 大文字 OR\n"
+                "除外: -語 / !語（語中のハイフンは通常文字）\n"
+                "フレーズ: \"blue eyes\" / 括弧: (a | b)\n"
+                "項目指定: lora: name: tag: folder: body:\n"
+                "状態指定: has:thumb has:lora is:fav is:natural is:tags"
+            )
+        )
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMinimumWidth(220)
         self.search_edit.setMaximumWidth(16777215)
@@ -628,6 +651,13 @@ class MainWindow(QMainWindow):
         primary_button_style = theme.button("primary", content_height=UI_BUTTON_HEIGHT)
         secondary_button_style = theme.button("secondary", content_height=UI_BUTTON_HEIGHT)
         ghost_button_style = theme.icon_button(content_height=UI_BUTTON_HEIGHT)
+
+        self.search_options_button = QPushButton(i18n.tr("検索オプション"))
+        self.search_options_button.setObjectName("searchOptionsButton")
+        self.search_options_button.setFixedHeight(TOOLBAR_BUTTON_SIZE)
+        self.search_options_button.setStyleSheet(secondary_button_style)
+        self.search_options_button.clicked.connect(self._open_search_options_menu)
+        self._update_search_options_button()
 
         # 2つのペイン開閉を1つの塊にまとめ、開いている側だけをハイライトする
         # （checkable で状態を表す）。接合部は1つの塊として読めるよう仕切り線だけ入れる。
@@ -751,6 +781,7 @@ class MainWindow(QMainWindow):
         toolbar_layout.addWidget(self.pane_tab_group)
         toolbar_layout.addSpacing(cluster_gap)
         toolbar_layout.addWidget(self.search_edit, 1)
+        toolbar_layout.addWidget(self.search_options_button)
         toolbar_layout.addSpacing(cluster_gap)
         toolbar_layout.addWidget(self.random_generation_button)
         toolbar_layout.addWidget(self.new_wildcard_button)
@@ -1195,6 +1226,13 @@ class MainWindow(QMainWindow):
         compose_copy_row.addWidget(self.compose_copy_with_lora_button, 1)
         compose_copy_row.addWidget(self.compose_copy_without_lora_button, 1)
         dock_layout.addLayout(compose_copy_row)
+        self.compose_send_to_comfyui_button = QPushButton(i18n.tr("ComfyUIへ送信"))
+        self.compose_send_to_comfyui_button.setMinimumWidth(0)
+        self.compose_send_to_comfyui_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.compose_send_to_comfyui_button.setStyleSheet(theme.button("secondary", content_height=28, font_size=theme.SMALL_SIZE + 1))
+        self.compose_send_to_comfyui_button.setToolTip(i18n.tr("合成プロンプト（LoRAタグ含む）を ComfyUI へ送信して生成キューに追加"))
+        self.compose_send_to_comfyui_button.clicked.connect(self.send_composed_to_comfyui)
+        dock_layout.addWidget(self.compose_send_to_comfyui_button)
 
         self.compose_dock_divider = _make_detail_divider()
         self.compose_dock.hide()
@@ -1408,6 +1446,13 @@ class MainWindow(QMainWindow):
 
         editor_layout.addWidget(modifier_panel)
         editor_layout.addLayout(copy_buttons_row)
+        self.send_to_comfyui_button = QPushButton(i18n.tr("ComfyUIへ送信"))
+        self.send_to_comfyui_button.setMinimumWidth(0)
+        self.send_to_comfyui_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.send_to_comfyui_button.setStyleSheet(theme.button("secondary"))
+        self.send_to_comfyui_button.setToolTip(i18n.tr("選択中のカード（LoRAタグ含む）を ComfyUI へ送信して生成キューに追加"))
+        self.send_to_comfyui_button.clicked.connect(self.send_current_to_comfyui)
+        editor_layout.addWidget(self.send_to_comfyui_button)
         right_content_layout.addWidget(editor_panel)
         right_content_layout.addWidget(_make_detail_divider())
 
@@ -2748,6 +2793,7 @@ class MainWindow(QMainWindow):
             # 再読込時は本文キャッシュを破棄し、外部編集されたプロンプトが古いまま残らないようにする
             self._content_load_cache.clear()
             self._compose_thumb_cache.clear()
+            self._natural_sentence_cache.clear()
             self._invalidate_entry_stat_cache()
 
             self._rebuild_folder_maps()
@@ -3003,6 +3049,7 @@ class MainWindow(QMainWindow):
     def _rebuild_entry_indexes(self) -> None:
         self.entry_by_path = {entry.abs_path: entry for entry in self.entries}
         self.search_cache = {entry.abs_path: entry.search_text for entry in self.entries}
+        self._natural_sentence_cache.clear()
 
     def _find_all_item(self) -> QTreeWidgetItem | None:
         for i in range(self.folder_tree.topLevelItemCount()):
@@ -3844,11 +3891,11 @@ class MainWindow(QMainWindow):
         self._filter_lora_cloud(self.lora_filter_search.text())
 
     def _filter_lora_cloud(self, text: str) -> None:
-        query = text.strip().casefold()
+        compiled = compile_simple_text_query(text)
         for index in range(self.lora_cloud.count()):
             item = self.lora_cloud.item(index)
             name = str(item.data(Qt.UserRole) or "")
-            item.setHidden(bool(query) and query not in name.casefold())
+            item.setHidden(not compiled.is_empty and not compiled.matches(name))
 
     def _on_lora_deselect_all(self, checked: bool = True) -> None:
         self.lora_cloud.blockSignals(True)
@@ -4522,8 +4569,227 @@ class MainWindow(QMainWindow):
         self.search_edit.setFocus()
         self.schedule_apply_filters()
 
+    def _is_entry_natural_sentence(self, entry: WildcardEntry) -> bool:
+        cached = self._natural_sentence_cache.get(entry.abs_path)
+        if cached is not None:
+            return cached
+        line = entry.first_line or ""
+        if not line and entry.content:
+            line = extract_prompt_line(entry.content)
+        result = bool(is_natural_sentence_line(line))
+        self._natural_sentence_cache[entry.abs_path] = result
+        return result
+
+    def _clear_search_history(self) -> None:
+        self.settings.search_history = []
+        completer = getattr(self, "_search_completer", None)
+        if completer is not None:
+            completer.model().setStringList([])
+        try:
+            self.ui_state_store.save(self.settings)
+        except Exception:
+            log.debug("検索履歴のクリア保存に失敗しました", exc_info=True)
+
+    def _apply_search_option_change(self) -> None:
+        self._update_search_options_button()
+        self.apply_filters()
+
+    def _reset_search_options(self) -> None:
+        self.search_options.reset()
+        self._apply_search_option_change()
+
+    def _update_search_options_button(self) -> None:
+        btn = getattr(self, "search_options_button", None)
+        if btn is None:
+            return
+        opts = self.search_options
+        count = opts.active_count()
+        if count <= 0:
+            btn.setText(i18n.tr("検索オプション"))
+            btn.setStyleSheet(theme.button("secondary", content_height=UI_BUTTON_HEIGHT))
+            btn.setToolTip(i18n.tr("検索対象・一致方法・サムネイル有無・形式・検索履歴"))
+            return
+        btn.setText(i18n.tr("検索オプション ({count})").format(count=count))
+        btn.setStyleSheet(
+            f"QPushButton {{"
+            f"background: {theme.SELECTED};"
+            f"color: {theme.TEXT};"
+            f"border: 1px solid {theme.ACCENT};"
+            f"border-radius: {theme.RADIUS_CONTROL}px;"
+            f"padding: 0px {theme.BUTTON_PADDING_X}px;"
+            f"font-size: {theme.FONT_SIZE}px;"
+            f"font-weight: 600;"
+            f"min-height: {UI_BUTTON_HEIGHT}px;"
+            f"max-height: {UI_BUTTON_HEIGHT}px;"
+            f"}}"
+            f"QPushButton:hover {{ background: {theme.HOVER_BG}; }}"
+        )
+        scope_labels = {
+            "all": i18n.tr("すべて（既定）"),
+            "name": i18n.tr("ファイル名のみ"),
+            "body": i18n.tr("本文のみ"),
+            "tag": i18n.tr("カスタムタグのみ"),
+            "lora": i18n.tr("LoRA名のみ"),
+        }
+        mode_labels = {
+            "and": i18n.tr("AND / 演算子検索（既定）"),
+            "or": i18n.tr("OR 検索（いずれかに一致）"),
+            "regex": i18n.tr("正規表現 (Regex)"),
+        }
+        thumb_labels = {
+            "with": i18n.tr("サムネありのみ"),
+            "without": i18n.tr("サムネなしのみ"),
+        }
+        format_labels = {
+            "natural": i18n.tr("自然文のみ"),
+            "tags": i18n.tr("タグ形式のみ"),
+        }
+        lines: list[str] = []
+        if opts.scope != "all":
+            lines.append(f"{i18n.tr('検索対象')}: {scope_labels[opts.scope]}")
+        if opts.mode != "and":
+            lines.append(f"{i18n.tr('一致方法')}: {mode_labels[opts.mode]}")
+        if opts.whole_word:
+            lines.append(i18n.tr("単語単位で一致（英単語）"))
+        if opts.search_all_folders:
+            lines.append(i18n.tr("検索時は全フォルダを対象"))
+        if opts.favorites_only:
+            lines.append(i18n.tr("お気に入りのみ"))
+        if opts.thumbnail_filter in thumb_labels:
+            lines.append(f"{i18n.tr('サムネイル')}: {thumb_labels[opts.thumbnail_filter]}")
+        if opts.format_filter in format_labels:
+            lines.append(f"{i18n.tr('プロンプト形式')}: {format_labels[opts.format_filter]}")
+        btn.setToolTip("\n".join(lines))
+
+    def _build_search_options_menu(self) -> QMenu:
+        opts = self.search_options
+        menu = QMenu(self)
+
+        def _make_submenu(title: str) -> QMenu:
+            sub = QMenu(title, menu)
+            menu.addMenu(sub)
+            return sub
+
+        scope_menu = _make_submenu(i18n.tr("検索対象"))
+        scope_group = QActionGroup(scope_menu)
+        scope_group.setExclusive(True)
+        for value, label in (
+            ("all", "すべて（既定）"),
+            ("name", "ファイル名のみ"),
+            ("body", "本文のみ"),
+            ("tag", "カスタムタグのみ"),
+            ("lora", "LoRA名のみ"),
+        ):
+            act = scope_menu.addAction(i18n.tr(label))
+            act.setCheckable(True)
+            act.setChecked(opts.scope == value)
+            scope_group.addAction(act)
+            act.triggered.connect(lambda checked=False, v=value: (setattr(self.search_options, "scope", v), self._apply_search_option_change()))
+
+        mode_menu = _make_submenu(i18n.tr("一致方法"))
+        mode_group = QActionGroup(mode_menu)
+        mode_group.setExclusive(True)
+        for value, label in (
+            ("and", "AND / 演算子検索（既定）"),
+            ("or", "OR 検索（いずれかに一致）"),
+            ("regex", "正規表現 (Regex)"),
+        ):
+            act = mode_menu.addAction(i18n.tr(label))
+            act.setCheckable(True)
+            act.setChecked(opts.mode == value)
+            mode_group.addAction(act)
+            act.triggered.connect(lambda checked=False, v=value: (setattr(self.search_options, "mode", v), self._apply_search_option_change()))
+
+        act_word = menu.addAction(i18n.tr("単語単位で一致（英単語）"))
+        act_word.setCheckable(True)
+        act_word.setChecked(opts.whole_word)
+        act_word.triggered.connect(lambda checked=False: (setattr(self.search_options, "whole_word", bool(checked)), self._apply_search_option_change()))
+
+        menu.addSeparator()
+
+        act_all_folders = menu.addAction(i18n.tr("検索時は全フォルダを対象"))
+        act_all_folders.setCheckable(True)
+        act_all_folders.setChecked(opts.search_all_folders)
+        act_all_folders.triggered.connect(lambda checked=False: (setattr(self.search_options, "search_all_folders", bool(checked)), self._apply_search_option_change()))
+
+        act_fav = menu.addAction(i18n.tr("お気に入りのみ"))
+        act_fav.setCheckable(True)
+        act_fav.setChecked(opts.favorites_only)
+        act_fav.triggered.connect(lambda checked=False: (setattr(self.search_options, "favorites_only", bool(checked)), self._apply_search_option_change()))
+
+        thumb_menu = _make_submenu(i18n.tr("サムネイル"))
+        thumb_group = QActionGroup(thumb_menu)
+        thumb_group.setExclusive(True)
+        for value, label in (
+            ("all", "すべて"),
+            ("with", "サムネありのみ"),
+            ("without", "サムネなしのみ"),
+        ):
+            act = thumb_menu.addAction(i18n.tr(label))
+            act.setCheckable(True)
+            act.setChecked(opts.thumbnail_filter == value)
+            thumb_group.addAction(act)
+            act.triggered.connect(lambda checked=False, v=value: (setattr(self.search_options, "thumbnail_filter", v), self._apply_search_option_change()))
+
+        format_menu = _make_submenu(i18n.tr("プロンプト形式"))
+        format_group = QActionGroup(format_menu)
+        format_group.setExclusive(True)
+        for value, label in (
+            ("all", "すべて"),
+            ("natural", "自然文のみ"),
+            ("tags", "タグ形式のみ"),
+        ):
+            act = format_menu.addAction(i18n.tr(label))
+            act.setCheckable(True)
+            act.setChecked(opts.format_filter == value)
+            format_group.addAction(act)
+            act.triggered.connect(lambda checked=False, v=value: (setattr(self.search_options, "format_filter", v), self._apply_search_option_change()))
+
+        menu.addSeparator()
+
+        history_menu = _make_submenu(i18n.tr("検索履歴"))
+        history = list(self.settings.search_history or [])
+        if history:
+            for item_text in history:
+                act_hist = history_menu.addAction(item_text.replace("&", "&&"))
+                act_hist.setProperty("i18n_skip", True)
+                act_hist.triggered.connect(lambda checked=False, q=item_text: self._search_by_tag(q))
+            history_menu.addSeparator()
+            act_clear_hist = history_menu.addAction(i18n.tr("履歴をクリア"))
+            act_clear_hist.triggered.connect(self._clear_search_history)
+        else:
+            act_empty = history_menu.addAction(i18n.tr("履歴なし"))
+            act_empty.setEnabled(False)
+
+        act_reset = menu.addAction(i18n.tr("検索オプションをリセット"))
+        act_reset.setEnabled(opts.active_count() > 0)
+        act_reset.triggered.connect(self._reset_search_options)
+        return menu
+
+    def _open_search_options_menu(self) -> None:
+        menu = self._build_search_options_menu()
+        btn = self.search_options_button
+        menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+
+    def _update_search_regex_error_ui(self, error: str) -> None:
+        if error == self._search_regex_error:
+            return
+        self._search_regex_error = error
+        if error:
+            self.search_edit.setStyleSheet(
+                theme.input_field(content_height=UI_BUTTON_HEIGHT)
+                + f"\nQLineEdit {{ border: 1px solid {theme.DANGER}; }}"
+            )
+            self.statusBar().showMessage(i18n.tr("正規表現エラー: {error}").format(error=error), 5000)
+        else:
+            self.search_edit.setStyleSheet(theme.input_field(content_height=UI_BUTTON_HEIGHT))
+
     def apply_filters(self) -> None:
-        query = self.search_edit.text().strip().lower()
+        raw_query = self.search_edit.text().strip()
+        opts = self.search_options
+        compiled = compile_search_query(raw_query, opts)
+        self._update_search_regex_error_ui(compiled.error)
+        bypass_folder = bool(opts.search_all_folders and raw_query)
         selected_abs = self.current_entry.abs_path if self.current_entry else None
         if not self.entries:
             self.filtered_entries = []
@@ -4553,20 +4819,32 @@ class MainWindow(QMainWindow):
                 return False
             if getattr(self, "_show_lost_only", False) and not entry_lost_loras(entry.lora_names, self._lost_lora_names):
                 return False
-            if self.current_folder_prefix == "__favorites__":
-                # お気に入りフォルダ：お気に入り登録済みのエントリのみ表示
-                if entry.abs_path not in self.favorite_paths:
-                    return False
-            elif self.current_folder_prefix.startswith("__favorites__/"):
-                # お気に入りツリー配下のサブフォルダ：お気に入り かつ 元フォルダ一致
-                if entry.abs_path not in self.favorite_paths:
-                    return False
-                fav_sub = self.current_folder_prefix[len("__favorites__/"):]
-                if entry.folder != fav_sub and not entry.folder.startswith(f"{fav_sub}/"):
-                    return False
-            elif self.current_folder_prefix:
-                if entry.folder != self.current_folder_prefix and not entry.folder.startswith(f"{self.current_folder_prefix}/"):
-                    return False
+            is_fav = entry.abs_path in self.favorite_paths
+            if opts.favorites_only and not is_fav:
+                return False
+            if opts.thumbnail_filter == "with" and not entry.has_thumbnail:
+                return False
+            if opts.thumbnail_filter == "without" and entry.has_thumbnail:
+                return False
+            if opts.format_filter == "natural" and not self._is_entry_natural_sentence(entry):
+                return False
+            if opts.format_filter == "tags" and self._is_entry_natural_sentence(entry):
+                return False
+            if not bypass_folder:
+                if self.current_folder_prefix == "__favorites__":
+                    # お気に入りフォルダ：お気に入り登録済みのエントリのみ表示
+                    if not is_fav:
+                        return False
+                elif self.current_folder_prefix.startswith("__favorites__/"):
+                    # お気に入りツリー配下のサブフォルダ：お気に入り かつ 元フォルダ一致
+                    if not is_fav:
+                        return False
+                    fav_sub = self.current_folder_prefix[len("__favorites__/"):]
+                    if entry.folder != fav_sub and not entry.folder.startswith(f"{fav_sub}/"):
+                        return False
+                elif self.current_folder_prefix:
+                    if entry.folder != self.current_folder_prefix and not entry.folder.startswith(f"{self.current_folder_prefix}/"):
+                        return False
             if selected_loras:
                 if not selected_loras.issubset(set(entry.lora_names)):
                     return False
@@ -4577,9 +4855,14 @@ class MainWindow(QMainWindow):
                 # 単一BaseModel一致。混在エントリはどのモデルにも含まれない
                 if self._entry_base_models(entry) != {model_filter}:
                     return False
-            if not query:
+            if compiled.is_empty:
                 return True
-            return query in self.search_cache.get(entry.abs_path, "")
+            return compiled.matches(
+                entry,
+                self.search_cache.get(entry.abs_path, entry.search_text),
+                is_favorite=is_fav,
+                is_natural_fn=lambda e=entry: self._is_entry_natural_sentence(e),
+            )
 
         filtered = self._sort_entries([entry for entry in self.entries if matches(entry)])
         self.filtered_entries = filtered
@@ -5812,6 +6095,61 @@ class MainWindow(QMainWindow):
             with_btn.show()
             with_btn.setEnabled(has_entry)
             without_btn.hide()
+        send_btn = getattr(self, "send_to_comfyui_button", None)
+        if send_btn is not None:
+            send_btn.setEnabled(has_entry)
+
+    def _on_comfyui_send_done(self, ok: bool, message: str) -> None:
+        self.statusBar().showMessage(message, 6000 if ok else 9000)
+        self.show_toast(message, 4000 if ok else 6000)
+
+    def _dispatch_to_comfyui(self, prompt_text: str, label: str) -> None:
+        import threading
+
+        base_url = str(getattr(self.settings, "comfyui_base_url", "") or "").strip()
+        wf_path = str(getattr(self.settings, "comfyui_workflow_path", "") or "").strip()
+        if not wf_path:
+            msg = "ComfyUI ワークフローJSONが未設定です。設定 → 共通設定 → ComfyUIワークフロー を指定してください。"
+            self.statusBar().showMessage(msg, 8000)
+            self.show_toast(msg, 6000)
+            return
+        if not (prompt_text or "").strip():
+            msg = "送信するプロンプトが空です。"
+            self.statusBar().showMessage(msg, 4000)
+            self.show_toast(msg, 4000)
+            return
+
+        self.statusBar().showMessage(f"ComfyUI へ送信中... ({label})", 3000)
+
+        def _worker() -> None:
+            try:
+                res = send_prompt_to_comfyui(base_url, wf_path, prompt_text)
+                lora_count = res.get("lora_count", 0)
+                seed = res.get("seed")
+                parts = [f"ComfyUI キュー追加完了 ({label})"]
+                if lora_count:
+                    parts.append(f"LoRA {lora_count}件")
+                if seed is not None:
+                    parts.append(f"Seed: {seed}")
+                self.comfyui_send_done.emit(True, " / ".join(parts))
+            except Exception as exc:
+                self.comfyui_send_done.emit(False, f"ComfyUI 送信失敗: {exc}")
+
+        threading.Thread(target=_worker, daemon=True, name="comfyui-send").start()
+
+    def send_current_to_comfyui(self) -> None:
+        if not self.current_entry:
+            return
+        out_text, _ = self._build_copy_output(self.editor.toPlainText(), include_lora=True)
+        self._dispatch_to_comfyui(out_text, self.current_entry.stem or self.current_entry.name)
+
+    def send_composed_to_comfyui(self) -> None:
+        if self._pinned_pose_entry is None:
+            return
+        result = self._build_compose_result()
+        if result is None:
+            return
+        self._dispatch_to_comfyui(result.text, "合成プロンプト")
 
     def _ensure_entry_loaded_for_copy(self, entry: WildcardEntry) -> None:
         if self.current_entry is not entry:
