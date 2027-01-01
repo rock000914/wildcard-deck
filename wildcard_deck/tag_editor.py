@@ -418,13 +418,21 @@ class TagEditorWidget(QWidget):
 
     def _enter_select_mode(self) -> None:
         self._select_mode = True
-        for chip in self._chips:
-            chip.set_select_mode(True)
+        self.flow_container.setUpdatesEnabled(False)
+        try:
+            for chip in self._chips:
+                chip.set_select_mode(True)
+        finally:
+            self.flow_container.setUpdatesEnabled(True)
 
     def _exit_select_mode(self) -> None:
         self._select_mode = False
-        for chip in self._chips:
-            chip.set_select_mode(False)
+        self.flow_container.setUpdatesEnabled(False)
+        try:
+            for chip in self._chips:
+                chip.set_select_mode(False)
+        finally:
+            self.flow_container.setUpdatesEnabled(True)
 
     def _delete_selected(self) -> None:
         selected_tags = [chip.tag for chip in self._chips if chip.is_selected()]

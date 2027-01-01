@@ -112,6 +112,33 @@ from .prompt_modifier import (
     ModifyResult,
     apply_modifiers,
 )
+from .slot_composer import (
+    ComposeResult,
+    PoseSlot,
+    ROLE_PRESETS,
+    ROLE_PRESET_MAP,
+    apply_role_to_slot,
+    compose_prefix_prompt,
+    detect_initial_slots,
+    make_pose_slot,
+    next_role_for_gender,
+)
+
+
+class _ComposeSlotCard(QFrame):
+    """クリックでアクティブ枠を切り替えられる合成スロットカード。"""
+
+    clicked = Signal(int)
+
+    def __init__(self, slot_index: int, parent=None):
+        super().__init__(parent)
+        self.slot_index = slot_index
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.slot_index)
+        super().mousePressEvent(event)
 
 log = logging.getLogger(__name__)
 
@@ -322,6 +349,14 @@ class MainWindow(QMainWindow):
         self.toast_popup: ToastPopup | None = None
         self.is_edit_mode = False
         self._is_content_loading = False
+        self._pinned_pose_entry: WildcardEntry | None = None
+        self._compose_slots: list[PoseSlot] = []
+        self._compose_active_index: int = 0
+        self._compose_slot_widgets: list[dict[str, object]] = []
+        self._compose_updating_ui: bool = False
+        self._compose_thumb_cache: dict[tuple[str, int, int], QPixmap] = {}
+        self._entry_stat_cache: dict[str, tuple[int, float, float]] = {}
+        self._scandir_cached_dirs: set[str] = set()
         self.cached_load_thread: QThread | None = None
         self.rescan_thread: QThread | None = None
         self.rescan_worker: RescanWorker | None = None
@@ -860,6 +895,7 @@ class MainWindow(QMainWindow):
         self.card_view.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.card_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.card_view.customContextMenuRequested.connect(self._show_card_context_menu)
+        self.card_view.clicked.connect(self._on_card_clicked_for_compose)
         self.card_view.doubleClicked.connect(self._on_card_double_clicked)
         self.card_view.setMinimumWidth(0)
         self.card_view.verticalScrollBar().valueChanged.connect(self._prefetch_visible_thumbnails)
@@ -916,6 +952,256 @@ class MainWindow(QMainWindow):
         self.path_label.hide()
         self._path_label_text = ""
 
+        # ポーズ固定＋サムネイル一覧から直接割当・文頭追加 合成ドック（ピン留め時のみ表示）
+        compose_compact_btn = f"""
+            QPushButton {{
+                background: {theme.SURFACE_RAISED};
+                border: 1px solid {theme.BORDER};
+                border-radius: {theme.RADIUS_CONTROL}px;
+                color: {theme.TEXT};
+                font-size: {theme.SMALL_SIZE}px;
+                padding: 0px 6px;
+                min-height: 22px;
+                max-height: 22px;
+            }}
+            QPushButton:hover {{ background: {theme.HOVER_BG}; border-color: {theme.BORDER_STRONG}; }}
+            QPushButton:pressed {{ background: {theme.PANEL_MAIN}; }}
+            QPushButton:disabled {{ color: {theme.TEXT_SUBTLE}; background: {theme.PANEL_SIDE}; border-color: {theme.BORDER}; }}
+        """
+        compose_icon_btn = f"""
+            QPushButton {{
+                background: transparent;
+                border: 1px solid {theme.BORDER};
+                border-radius: {theme.RADIUS_CONTROL}px;
+                color: {theme.TEXT_MUTED};
+                font-size: {theme.SMALL_SIZE}px;
+                padding: 0px;
+                min-height: 20px;
+                max-height: 20px;
+            }}
+            QPushButton:hover {{ background: {theme.GHOST_HOVER}; border-color: {theme.BORDER_STRONG}; color: {theme.TEXT}; }}
+            QPushButton:pressed {{ background: {theme.GHOST_PRESSED}; }}
+            QPushButton:disabled {{ color: {theme.BORDER_STRONG}; border-color: {theme.BORDER}; }}
+        """
+        compose_role_combo = f"""
+            QComboBox {{
+                background: {theme.APP_BG};
+                border: 1px solid {theme.BORDER};
+                border-radius: {theme.RADIUS_CONTROL}px;
+                color: {theme.TEXT};
+                font-size: {theme.SMALL_SIZE}px;
+                padding: 0px 4px;
+                min-height: 20px;
+                max-height: 20px;
+            }}
+            QComboBox:hover {{ border-color: {theme.BORDER_STRONG}; }}
+            QComboBox:focus {{ border-color: {theme.ACCENT}; }}
+            QComboBox::drop-down {{ border: none; width: 14px; }}
+            QComboBox QAbstractItemView {{
+                background: {theme.PANEL_MAIN};
+                border: 1px solid {theme.BORDER};
+                color: {theme.TEXT};
+                selection-background-color: {theme.SELECTED};
+            }}
+        """
+        self._compose_icon_btn_style = compose_icon_btn
+        self._compose_role_combo_style = compose_role_combo
+
+        accent_action_btn = f"""
+            QPushButton {{
+                background: {theme.SELECTED};
+                border: 1px solid {theme.ACCENT};
+                border-radius: {theme.RADIUS_CONTROL}px;
+                color: {theme.ACCENT_TEXT};
+                font-size: {theme.SMALL_SIZE + 1}px;
+                font-weight: 600;
+                padding: 0px 10px;
+                min-height: 26px;
+                max-height: 26px;
+            }}
+            QPushButton:hover {{ background: {theme.ACCENT}; border-color: {theme.ACCENT_HOVER}; color: {theme.ACCENT_TEXT}; }}
+            QPushButton:pressed {{ background: {theme.ACCENT_PRESSED}; border-color: {theme.ACCENT_PRESSED}; }}
+            QPushButton:disabled {{ background: {theme.PANEL_SIDE}; border-color: {theme.BORDER}; color: {theme.TEXT_SUBTLE}; font-weight: normal; }}
+        """
+        step_heading_style = (
+            f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE}px; font-weight: 600;"
+            " background: transparent; border: none; margin-top: 2px;"
+        )
+        self.compose_dock = QFrame()
+        self.compose_dock.setObjectName("composeDock")
+        self.compose_dock.setMinimumWidth(0)
+        self.compose_dock.setStyleSheet(f"""
+            QFrame#composeDock {{
+                background: {theme.PANEL_MAIN};
+                border: 1px solid {theme.ACCENT};
+                border-radius: {theme.RADIUS_PANEL}px;
+            }}
+        """)
+        dock_layout = QVBoxLayout(self.compose_dock)
+        dock_layout.setContentsMargins(8, 8, 8, 8)
+        dock_layout.setSpacing(6)
+
+        dock_header = QHBoxLayout()
+        dock_header.setContentsMargins(0, 0, 0, 0)
+        dock_header.setSpacing(4)
+        self.compose_dock_title = QLabel(i18n.tr("キャラ合成モード"))
+        self.compose_dock_title.setMinimumWidth(0)
+        self.compose_dock_title.setStyleSheet(
+            f"color: {theme.ACCENT_TEXT}; font-size: {theme.SMALL_SIZE + 1}px; font-weight: 600; background: transparent; border: none;"
+        )
+        self.compose_replace_pose_button = QPushButton(i18n.tr("ポーズ変更"))
+        self.compose_replace_pose_button.setStyleSheet(compose_compact_btn)
+        self.compose_replace_pose_button.setToolTip(i18n.tr("選択中のカードへ固定ポーズを切り替える（割当キャラは維持）"))
+        self.compose_replace_pose_button.clicked.connect(self.replace_pinned_pose_with_current)
+        self.compose_unpin_button = QPushButton(i18n.tr("終了"))
+        self.compose_unpin_button.setStyleSheet(compose_compact_btn)
+        self.compose_unpin_button.clicked.connect(self.unpin_compose_pose)
+        dock_header.addWidget(self.compose_dock_title, 1)
+        dock_header.addWidget(self.compose_replace_pose_button, 0)
+        dock_header.addWidget(self.compose_unpin_button, 0)
+        dock_layout.addLayout(dock_header)
+
+        pose_heading = QLabel(i18n.tr("① 固定ポーズ"))
+        pose_heading.setStyleSheet(step_heading_style)
+        dock_layout.addWidget(pose_heading)
+
+        pose_badge = QFrame()
+        pose_badge.setObjectName("composePoseBadge")
+        pose_badge.setMinimumWidth(0)
+        pose_badge.setStyleSheet(f"""
+            QFrame#composePoseBadge {{
+                background: {theme.APP_BG};
+                border: 1px solid {theme.BORDER};
+                border-radius: {theme.RADIUS_CONTROL}px;
+            }}
+        """)
+        pose_badge_layout = QHBoxLayout(pose_badge)
+        pose_badge_layout.setContentsMargins(4, 4, 6, 4)
+        pose_badge_layout.setSpacing(6)
+        self.compose_pose_thumb = QLabel()
+        self.compose_pose_thumb.setFixedSize(28, 38)
+        self.compose_pose_thumb.setAlignment(Qt.AlignCenter)
+        self.compose_pose_thumb.setStyleSheet(
+            f"background: {theme.PANEL_SIDE}; border: 1px solid {theme.BORDER}; border-radius: 3px; color: {theme.TEXT_SUBTLE}; font-size: 9px;"
+        )
+        self.compose_pose_name_label = QLabel("")
+        self.compose_pose_name_label.setMinimumWidth(0)
+        self.compose_pose_name_label.setWordWrap(False)
+        self.compose_pose_name_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.compose_pose_name_label.setStyleSheet(
+            f"color: {theme.TEXT}; font-size: {theme.SMALL_SIZE}px; background: transparent; border: none;"
+        )
+        pose_badge_layout.addWidget(self.compose_pose_thumb, 0)
+        pose_badge_layout.addWidget(self.compose_pose_name_label, 1)
+        dock_layout.addWidget(pose_badge)
+
+        self.compose_slots_heading = QLabel(
+            i18n.tr("② キャラクター（{assigned}/{total}人）").format(assigned=0, total=0)
+        )
+        self.compose_slots_heading.setStyleSheet(step_heading_style)
+        dock_layout.addWidget(self.compose_slots_heading)
+
+        self.compose_slots_container = QWidget()
+        self.compose_slots_container.setMinimumWidth(0)
+        self.compose_slots_container.setStyleSheet("background: transparent; border: none;")
+        self.compose_slots_layout = QVBoxLayout(self.compose_slots_container)
+        self.compose_slots_layout.setContentsMargins(0, 0, 0, 0)
+        self.compose_slots_layout.setSpacing(5)
+        dock_layout.addWidget(self.compose_slots_container)
+
+        self.compose_assign_selected_button = QPushButton(i18n.tr("キャラクターをセット"))
+        self.compose_assign_selected_button.setMinimumWidth(0)
+        self.compose_assign_selected_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.compose_assign_selected_button.setStyleSheet(accent_action_btn)
+        self.compose_assign_selected_button.setToolTip(
+            i18n.tr("一覧で選んでいるキャラを青枠のスロットにセットします")
+        )
+        self.compose_assign_selected_button.clicked.connect(self.assign_current_entry_to_active_slot)
+        dock_layout.addWidget(self.compose_assign_selected_button)
+
+        self.compose_quick_assign_check = QCheckBox(i18n.tr("一覧クリックで自動セット"))
+        self.compose_quick_assign_check.setStyleSheet(
+            f"QCheckBox {{ color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE}px; spacing: 4px; background: transparent; }}"
+        )
+        self.compose_quick_assign_check.setToolTip(
+            i18n.tr("ONにすると、一覧のカードをクリックするだけで青枠のスロットへ順番にセットします")
+        )
+        dock_layout.addWidget(self.compose_quick_assign_check)
+
+        utility_row = QHBoxLayout()
+        utility_row.setContentsMargins(0, 0, 0, 0)
+        utility_row.setSpacing(4)
+        self.compose_random_visible_button = QPushButton(i18n.tr("ランダム割当"))
+        self.compose_random_visible_button.setIcon(icon_random(text_gap=False))
+        self.compose_random_visible_button.setIconSize(QSize(12, 12))
+        self.compose_random_visible_button.setMinimumWidth(0)
+        self.compose_random_visible_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.compose_random_visible_button.setStyleSheet(compose_compact_btn)
+        self.compose_random_visible_button.setToolTip(
+            i18n.tr("表示中の一覧から重複なしで全枠に割り当てます")
+        )
+        self.compose_random_visible_button.clicked.connect(self.randomize_compose_slots_from_visible)
+        self.compose_add_girl_button = QPushButton(i18n.tr("+ 女性"))
+        self.compose_add_girl_button.setStyleSheet(compose_compact_btn)
+        self.compose_add_girl_button.clicked.connect(lambda: self.add_compose_slot("girl"))
+        self.compose_add_man_button = QPushButton(i18n.tr("+ 男性"))
+        self.compose_add_man_button.setStyleSheet(compose_compact_btn)
+        self.compose_add_man_button.clicked.connect(lambda: self.add_compose_slot("man"))
+        utility_row.addWidget(self.compose_random_visible_button, 2)
+        utility_row.addWidget(self.compose_add_girl_button, 1)
+        utility_row.addWidget(self.compose_add_man_button, 1)
+        dock_layout.addLayout(utility_row)
+
+        preview_heading = QLabel(i18n.tr("③ 合成プロンプト"))
+        preview_heading.setStyleSheet(step_heading_style)
+        dock_layout.addWidget(preview_heading)
+
+        self.compose_preview_status_label = QLabel()
+        self.compose_preview_status_label.setWordWrap(True)
+        self.compose_preview_status_label.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE}px; background: transparent; border: none;"
+        )
+        dock_layout.addWidget(self.compose_preview_status_label)
+
+        self.compose_preview_edit = QPlainTextEdit()
+        self.compose_preview_edit.setReadOnly(True)
+        self.compose_preview_edit.setFixedHeight(72)
+        self.compose_preview_edit.setMinimumWidth(0)
+        self.compose_preview_edit.setStyleSheet(f"""
+            QPlainTextEdit {{
+                background: {theme.APP_BG};
+                border: 1px solid {theme.BORDER};
+                border-radius: {theme.RADIUS_CONTROL}px;
+                color: {theme.TEXT_MUTED};
+                font-size: {theme.SMALL_SIZE}px;
+                padding: 3px 6px;
+            }}
+        """)
+        dock_layout.addWidget(self.compose_preview_edit)
+
+        compose_copy_row = QHBoxLayout()
+        compose_copy_row.setContentsMargins(0, 0, 0, 0)
+        compose_copy_row.setSpacing(4)
+        self.compose_copy_with_lora_button = QPushButton(i18n.tr("合成プロンプトをコピー"))
+        self.compose_copy_with_lora_button.setMinimumWidth(0)
+        self.compose_copy_with_lora_button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.compose_copy_with_lora_button.setStyleSheet(theme.button("primary", content_height=28, font_size=theme.SMALL_SIZE + 1))
+        self.compose_copy_with_lora_button.clicked.connect(lambda: self.copy_composed_prompt(True))
+        self.compose_copy_without_lora_button = QPushButton(i18n.tr("LoRAなしで合成コピー"))
+        self.compose_copy_without_lora_button.setMinimumWidth(0)
+        self.compose_copy_without_lora_button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.compose_copy_without_lora_button.setStyleSheet(theme.button("secondary", content_height=28, font_size=theme.SMALL_SIZE + 1))
+        self.compose_copy_without_lora_button.clicked.connect(lambda: self.copy_composed_prompt(False))
+        compose_copy_row.addWidget(self.compose_copy_with_lora_button, 1)
+        compose_copy_row.addWidget(self.compose_copy_without_lora_button, 1)
+        dock_layout.addLayout(compose_copy_row)
+
+        self.compose_dock_divider = _make_detail_divider()
+        self.compose_dock.hide()
+        self.compose_dock_divider.hide()
+        right_content_layout.addWidget(self.compose_dock)
+        right_content_layout.addWidget(self.compose_dock_divider)
+
         preview_panel = QFrame()
         preview_panel.setObjectName("detailPreviewPanel")
         preview_panel.setMinimumWidth(0)
@@ -939,6 +1225,15 @@ class MainWindow(QMainWindow):
         preview_layout.addWidget(self.thumbnail_label)
         preview_layout.addWidget(self.detail_title_label)
         preview_layout.addWidget(self.path_label)
+
+        self.pin_pose_button = QPushButton(i18n.tr("このポーズでキャラ合成"))
+        self.pin_pose_button.setMinimumWidth(0)
+        self.pin_pose_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.pin_pose_button.setStyleSheet(accent_action_btn)
+        self.pin_pose_button.setToolTip(i18n.tr("このカードを固定ポーズにして、中央一覧からキャラを割り当てます"))
+        self.pin_pose_button.clicked.connect(self.pin_current_entry_for_compose)
+        self.pin_pose_button.setEnabled(False)
+        preview_layout.addWidget(self.pin_pose_button)
 
         lora_section_label = QLabel("LoRA")
         lora_section_label.setStyleSheet(theme.heading("margin-top: 4px;"))
@@ -991,15 +1286,6 @@ class MainWindow(QMainWindow):
         self.prompt_tags_edit.tagCopied.connect(lambda t: self.show_toast(f"コピー: {t}", 4000))
         editor_layout.addWidget(self.prompt_tags_edit)
 
-        # コピー出力時アングル・表情変更パネル（元本文や .txt は一切変更しない）
-        modifier_panel = QFrame()
-        modifier_panel.setObjectName("detailModifierPanel")
-        modifier_panel.setMinimumWidth(0)
-        modifier_panel.setStyleSheet("QFrame#detailModifierPanel { background: transparent; border: none; }")
-        modifier_layout = QVBoxLayout(modifier_panel)
-        modifier_layout.setContentsMargins(0, 0, 0, 0)
-        modifier_layout.setSpacing(4)
-
         compact_combo_style = f"""
             QComboBox {{
                 background: {theme.PANEL_MAIN};
@@ -1037,6 +1323,15 @@ class MainWindow(QMainWindow):
             QPushButton:disabled {{ color: {theme.BORDER_STRONG}; border-color: {theme.BORDER}; }}
         """
         compact_label_style = f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE + 1}px; background: transparent; border: none;"
+
+        # コピー出力時アングル・表情変更パネル（元本文や .txt は一切変更しない）
+        modifier_panel = QFrame()
+        modifier_panel.setObjectName("detailModifierPanel")
+        modifier_panel.setMinimumWidth(0)
+        modifier_panel.setStyleSheet("QFrame#detailModifierPanel { background: transparent; border: none; }")
+        modifier_layout = QVBoxLayout(modifier_panel)
+        modifier_layout.setContentsMargins(0, 0, 0, 0)
+        modifier_layout.setSpacing(4)
 
         def _make_modifier_row(label_text: str, presets, on_random, on_reset):
             row = QHBoxLayout()
@@ -1664,6 +1959,56 @@ class MainWindow(QMainWindow):
         self.lora_container.setVisible(self.lora_container.isHidden())
         self._update_panel_toggle_buttons()
 
+    def _invalidate_entry_stat_cache(self, abs_path: str | None = None) -> None:
+        if abs_path is None:
+            self._entry_stat_cache.clear()
+            self._scandir_cached_dirs.clear()
+        else:
+            self._entry_stat_cache.pop(abs_path, None)
+
+    def _get_entry_stat(self, abs_path: str) -> tuple[int, float, float]:
+        """``(size, ctime, mtime)`` を親フォルダ一括 scandir キャッシュ経由で返す。
+
+        Google Drive 上で 1 ファイルずつ ``Path.stat()`` すると 1,800 件で約 1.1 秒かかるが、
+        ``os.scandir`` なら 1 フォルダ 0.03 秒で取得でき、2 回目以降はメモリ参照のみ。
+        """
+        cached = self._entry_stat_cache.get(abs_path)
+        if cached is not None:
+            return cached
+        norm_key = os.path.normcase(os.path.normpath(abs_path))
+        cached = self._entry_stat_cache.get(norm_key)
+        if cached is not None:
+            return cached
+        parent = os.path.dirname(abs_path)
+        parent_key = os.path.normcase(os.path.normpath(parent))
+        if parent and parent_key not in self._scandir_cached_dirs:
+            self._scandir_cached_dirs.add(parent_key)
+            try:
+                with os.scandir(parent) as it:
+                    for dir_entry in it:
+                        try:
+                            if not dir_entry.name.lower().endswith(".txt"):
+                                continue
+                            st = dir_entry.stat(follow_symlinks=False)
+                            val = (st.st_size, st.st_ctime, st.st_mtime)
+                            self._entry_stat_cache[dir_entry.path] = val
+                            self._entry_stat_cache[os.path.normcase(os.path.normpath(dir_entry.path))] = val
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+            cached = self._entry_stat_cache.get(abs_path) or self._entry_stat_cache.get(norm_key)
+            if cached is not None:
+                return cached
+        try:
+            st = os.stat(abs_path)
+            val = (st.st_size, st.st_ctime, st.st_mtime)
+        except OSError:
+            val = (0, 0.0, 0.0)
+        self._entry_stat_cache[abs_path] = val
+        self._entry_stat_cache[norm_key] = val
+        return val
+
     def _sort_entries(self, entries: list[WildcardEntry]) -> list[WildcardEntry]:
         sort_key = getattr(self.settings, "sort_key", "name")
         sort_order = getattr(self.settings, "sort_order", "asc")
@@ -1671,25 +2016,13 @@ class MainWindow(QMainWindow):
 
         if sort_key == "size":
             def sort_func(entry: WildcardEntry) -> tuple:
-                try:
-                    size = Path(entry.abs_path).stat().st_size
-                except OSError:
-                    size = 0
-                return (size,)
+                return (self._get_entry_stat(entry.abs_path)[0],)
         elif sort_key == "created":
             def sort_func(entry: WildcardEntry) -> tuple:
-                try:
-                    ctime = Path(entry.abs_path).stat().st_ctime
-                except OSError:
-                    ctime = 0
-                return (ctime,)
+                return (self._get_entry_stat(entry.abs_path)[1],)
         elif sort_key == "updated":
             def sort_func(entry: WildcardEntry) -> tuple:
-                try:
-                    mtime = Path(entry.abs_path).stat().st_mtime
-                except OSError:
-                    mtime = 0
-                return (mtime,)
+                return (self._get_entry_stat(entry.abs_path)[2],)
         elif sort_key == "path":
             def sort_func(entry: WildcardEntry) -> tuple:
                 return (natural_sort_key(entry.rel_path),)
@@ -2076,6 +2409,17 @@ class MainWindow(QMainWindow):
         target = self.frameGeometry().center()
         geometry = widget.frameGeometry()
         geometry.moveCenter(target)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if geometry.right() > avail.right():
+                geometry.moveRight(avail.right())
+            if geometry.bottom() > avail.bottom():
+                geometry.moveBottom(avail.bottom())
+            if geometry.left() < avail.left():
+                geometry.moveLeft(avail.left())
+            if geometry.top() < avail.top():
+                geometry.moveTop(avail.top())
         widget.move(geometry.topLeft())
 
     def _exec_message_box(
@@ -2233,34 +2577,12 @@ class MainWindow(QMainWindow):
         self._start_unmade_wildcard_scan(json_path=json_path)
 
     def _start_unmade_wildcard_scan(self, *, json_path: str | None) -> None:
-        """未作成LoRA一覧のスキャンをバックグラウンドスレッドで開始し、完了後にダイアログを開く。
+        """新規作成ダイアログを即座に開き、未作成LoRA検索はダイアログ内で非同期実行する。
 
-        以前は self._scan_unmade_wildcards() をUIスレッド上で同期実行してから
-        NewWildcardDialog を生成していたため、lora_root配下のファイル数や
-        ワイルドカード総数が多い環境ではダイアログを開く操作自体がプチフリーズしていた。
+        以前はモーダル進捗ダイアログで全 LoRA 走査完了を待っていたため起動が非常に重かった。
+        また LoRA 未設定・0件時や応答の遅いドライブでも UI が固まらないようにする。
         """
-        if not self.settings.lora_root:
-            self._launch_new_wildcard_dialog(None, json_path)
-            return
-        if self.unmade_scan_thread is not None and self.unmade_scan_thread.isRunning():
-            return
-
-        self._pending_dialog_json_path = json_path
-        known_keys = self._build_known_lora_keys()
-
-        self._unmade_scan_progress = self._create_progress_dialog(
-            "未作成LoRA検索", "未作成のLoRAを検索中...", can_cancel=False
-        )
-
-        self.unmade_scan_thread = QThread(self)
-        self.unmade_scan_worker = UnmadeWildcardScanWorker(self.settings.lora_root, known_keys)
-        self.unmade_scan_worker.moveToThread(self.unmade_scan_thread)
-        self.unmade_scan_thread.started.connect(self.unmade_scan_worker.run)
-        self.unmade_scan_worker.finished.connect(self._on_unmade_scan_finished)
-        self.unmade_scan_worker.failed.connect(self._on_unmade_scan_failed)
-        self.unmade_scan_worker.finished.connect(self._cleanup_unmade_scan_worker)
-        self.unmade_scan_worker.failed.connect(self._cleanup_unmade_scan_worker)
-        self.unmade_scan_thread.start()
+        self._launch_new_wildcard_dialog(None, json_path)
 
     def _on_unmade_scan_finished(self, items: list[dict]) -> None:
         json_path = self._pending_dialog_json_path
@@ -2296,12 +2618,18 @@ class MainWindow(QMainWindow):
         return set(index) if index else None
 
     def _launch_new_wildcard_dialog(self, unmade: list[dict] | None, json_path: str | None) -> None:
+        lora_root = (self.settings.lora_root or "").strip()
+        auto_scan = bool(unmade is None and lora_root and Path(lora_root).is_dir())
         dialog = NewWildcardDialog(
             self.settings, self.repo, self.api, self.folder_children_map,
             unmade_items=unmade, custom_tabs=self.settings.new_wildcard_custom_tabs,
             parent=self, lora_weight_names_provider=self._latest_lora_weight_names,
             before_generation=self._ensure_generation_service_ready,
             after_generation=lambda: self._generation_service.finish_generation(self.settings),
+            known_lora_keys=self._build_known_lora_keys(),
+            base_map=self._lora_base_model_map,
+            auto_scan_unmade=auto_scan,
+            show_lora_panel=True,
         )
         QTimer.singleShot(0, lambda: self._center_window(dialog))
         if json_path:
@@ -2321,9 +2649,21 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"設定の保存に失敗しました: {exc}", 6000)
         if not dialog.created_entries:
             return
+        index_by_abs = {e.abs_path: i for i, e in enumerate(self.entries)}
+        index_by_rel = {e.rel_path: i for i, e in enumerate(self.entries)}
         for entry in dialog.created_entries:
             refreshed = self.repo.refresh_entry(self.settings, Path(entry.abs_path))
-            self.entries.append(refreshed)
+            self._invalidate_entry_stat_cache(refreshed.abs_path)
+            existing_idx = index_by_abs.get(refreshed.abs_path)
+            if existing_idx is None:
+                existing_idx = index_by_rel.get(refreshed.rel_path)
+            if existing_idx is not None:
+                self.entries[existing_idx] = refreshed
+            else:
+                new_idx = len(self.entries)
+                self.entries.append(refreshed)
+                index_by_abs[refreshed.abs_path] = new_idx
+                index_by_rel[refreshed.rel_path] = new_idx
         self._rebuild_entry_indexes()
         self.apply_filters()
         self.statusBar().showMessage(f"{len(dialog.created_entries)} 件のワイルドカードを作成しました", 4000)
@@ -2407,6 +2747,8 @@ class MainWindow(QMainWindow):
             self.search_cache = {entry.abs_path: entry.search_text for entry in self.entries}
             # 再読込時は本文キャッシュを破棄し、外部編集されたプロンプトが古いまま残らないようにする
             self._content_load_cache.clear()
+            self._compose_thumb_cache.clear()
+            self._invalidate_entry_stat_cache()
 
             self._rebuild_folder_maps()
             self._rebuild_folder_tree()
@@ -2421,6 +2763,7 @@ class MainWindow(QMainWindow):
                 if refreshed_current is not None:
                     self.current_entry = refreshed_current
                     self._show_entry(refreshed_current)
+            self._refresh_compose_dock_after_reload()
             # 【F5修正】再スキャン後に全サムネイルキャッシュをクリアして
             # 強制再描画。サムネイルファイルが同じパスに上書き保存された場合、
             # set_entries の fields_changed チェックでは検出できないため。
@@ -2909,9 +3252,15 @@ class MainWindow(QMainWindow):
         self._populate_folder_children(item)
 
     def _on_folder_changed(self) -> None:
+        if self._folder_tree_populating:
+            return
         item = self.folder_tree.currentItem()
         self.current_folder_prefix = item.data(0, Qt.UserRole) if item else ""
-        self.schedule_apply_filters()
+        # フォルダ切替は離散操作なので 250ms デバウンスを待たず即時反映する
+        self.filter_timer.stop()
+        self.apply_filters()
+        self.card_view.scrollToTop()
+        QTimer.singleShot(0, self._prefetch_visible_thumbnails)
 
     @staticmethod
     def _base_model_from_name(text: str) -> str:
@@ -4274,6 +4623,7 @@ class MainWindow(QMainWindow):
         self._apply_lora_list_height(0)
         self.prompt_tags_edit.set_tags([])
         self.editor.clear()
+        self._update_pin_controls_state()
         self._update_copy_buttons_state()
         self._refresh_modifier_preview()
 
@@ -4295,6 +4645,17 @@ class MainWindow(QMainWindow):
             return
         self.current_entry = entry
         self._show_entry(entry)
+        # 合成モード中はダブルクリックで青枠スロットへ直接セットする（Ctrl+ダブルクリックは従来通りコピー）
+        if (
+            self._pinned_pose_entry is not None
+            and not (QApplication.queryKeyboardModifiers() & Qt.ControlModifier)
+        ):
+            if (
+                not self.compose_quick_assign_check.isChecked()
+                and entry.abs_path != self._pinned_pose_entry.abs_path
+            ):
+                self.assign_entry_to_compose_slot(self._compose_active_index, entry, advance=True)
+            return
         # 2枚以上持つカードは「めくる」方に使い、1枚だけのカードは従来通りコピー。
         # コピー手順を失わないよう、多画像カードでも Ctrl+ダブルクリック＝コピー。
         if not (QApplication.queryKeyboardModifiers() & Qt.ControlModifier):
@@ -4342,6 +4703,7 @@ class MainWindow(QMainWindow):
             self._queue_entry_content_load(entry.abs_path)
         self._preview_cache_key = None
         self._update_preview_pixmap()
+        self._update_pin_controls_state()
         self._update_copy_buttons_state()
         self._refresh_modifier_preview()
 
@@ -4376,6 +4738,7 @@ class MainWindow(QMainWindow):
                 self.editor.setPlainText(content)
         with QSignalBlocker(self.prompt_tags_edit):
             self.prompt_tags_edit.set_tags(parse_prompt_tags(content))
+        self._update_pin_controls_state()
         self._update_copy_buttons_state()
         self._refresh_modifier_preview()
 
@@ -4388,6 +4751,7 @@ class MainWindow(QMainWindow):
             with QSignalBlocker(self.editor):
                 self.editor.setPlainText("")
         self.editor.setPlaceholderText(f"本文の読み込みに失敗しました: {message}")
+        self._update_pin_controls_state()
         self._update_copy_buttons_state()
         self._refresh_modifier_preview()
 
@@ -4419,6 +4783,8 @@ class MainWindow(QMainWindow):
             if self.save_current_entry():
                 self._set_edit_mode(False)
             return
+        if self._is_content_loading:
+            self._ensure_entry_loaded_for_copy(self.current_entry)
         self._set_edit_mode(True)
         self.editor.setFocus()
 
@@ -4473,6 +4839,20 @@ class MainWindow(QMainWindow):
             fav_label = "★ お気に入りを解除" if all_fav else "☆ お気に入りに追加"
 
         menu = QMenu(self)
+        if (
+            self._pinned_pose_entry is not None
+            and not is_multi
+            and entry.abs_path != self._pinned_pose_entry.abs_path
+        ):
+            slot_menu = menu.addMenu(i18n.tr("キャラ合成の枠にセット"))
+            for slot_idx, slot in enumerate(self._compose_slots):
+                role_label = i18n.tr(slot.label)
+                suffix = f" ({slot.char_label})" if slot.char_label else ""
+                slot_action = slot_menu.addAction(f"{slot_idx + 1}. {role_label}{suffix}")
+                slot_action.triggered.connect(
+                    lambda checked=False, idx=slot_idx, e=entry: self.assign_entry_to_compose_slot(idx, e)
+                )
+            menu.addSeparator()
         fav_action = menu.addAction(fav_label)
         menu.addSeparator()
         thumb_action = menu.addAction(f"サムネイル生成 ({count}件)" if is_multi else "サムネイル生成")
@@ -4684,10 +5064,11 @@ class MainWindow(QMainWindow):
             return
         text = self.editor.toPlainText().strip()
         tags = [t.strip() for t in text.split(",") if t.strip()]
+        deduped_tags = list(dict.fromkeys(tags))[:self.prompt_tags_edit.MAX_CHIPS]
         current = self.prompt_tags_edit.tags()
-        if tags != current:
+        if deduped_tags != current:
             with QSignalBlocker(self.prompt_tags_edit):
-                self.prompt_tags_edit.set_tags(tags)
+                self.prompt_tags_edit.set_tags(deduped_tags)
         self._update_copy_buttons_state()
         self._refresh_modifier_preview()
 
@@ -4723,6 +5104,7 @@ class MainWindow(QMainWindow):
         self.current_entry = updated
         self._set_edit_mode(False)
         self._rebuild_entry_indexes()
+        self._invalidate_entry_stat_cache(updated.abs_path)
         self._refresh_lora_weight_index()
 
         self.filter_timer.stop()
@@ -4815,6 +5197,551 @@ class MainWindow(QMainWindow):
         self.angle_reset_button.setEnabled(angle_key != "original")
         self.expression_reset_button.setEnabled(expr_key != "original")
         self._refresh_modifier_preview()
+        self._refresh_compose_preview()
+
+    # -------------------------------------------------------------------------
+    # ポーズ固定＋サムネイル一覧から直接割当・文頭追加 合成ドック
+    # -------------------------------------------------------------------------
+
+    def _update_pin_controls_state(self) -> None:
+        has_entry = self.current_entry is not None
+        is_pinned_current = (
+            has_entry
+            and self._pinned_pose_entry is not None
+            and self.current_entry.abs_path == self._pinned_pose_entry.abs_path
+        )
+        pin_btn = getattr(self, "pin_pose_button", None)
+        if pin_btn is not None:
+            if self._pinned_pose_entry is not None:
+                # 合成モード中は誤ってキャラでポーズを上書きしないよう非表示にする（切替はヘッダの「ポーズ変更」に一本化）
+                pin_btn.hide()
+            else:
+                pin_btn.setText(i18n.tr("このポーズでキャラ合成"))
+                pin_btn.setEnabled(has_entry)
+                pin_btn.show()
+        assign_btn = getattr(self, "compose_assign_selected_button", None)
+        if assign_btn is not None:
+            can_assign = (
+                has_entry
+                and self._pinned_pose_entry is not None
+                and not is_pinned_current
+            )
+            assign_btn.setEnabled(can_assign)
+        replace_btn = getattr(self, "compose_replace_pose_button", None)
+        if replace_btn is not None:
+            can_replace = (
+                has_entry
+                and self._pinned_pose_entry is not None
+                and not is_pinned_current
+            )
+            replace_btn.setEnabled(can_replace)
+
+    def _get_entry_text_for_compose(self, entry: WildcardEntry | None) -> str:
+        if entry is None:
+            return ""
+        cached = self._content_load_cache.get(entry.abs_path)
+        if cached is not None:
+            self._content_load_cache.move_to_end(entry.abs_path)
+            return cached
+        if entry.content:
+            return entry.content
+        try:
+            loaded = self.repo.load_entry_content(Path(entry.abs_path))
+            self._content_load_cache[entry.abs_path] = loaded
+            self._content_load_cache.move_to_end(entry.abs_path)
+            while len(self._content_load_cache) > self._content_load_cache_max:
+                self._content_load_cache.popitem(last=False)
+            return loaded
+        except Exception:
+            log.debug("Failed to load compose entry text: %s", entry.abs_path, exc_info=True)
+            return entry.first_line or ""
+
+    def _load_small_thumb_pixmap(self, thumb_path: str | None, width: int, height: int) -> QPixmap | None:
+        if not thumb_path:
+            return None
+        key = (thumb_path, width, height)
+        cached = self._compose_thumb_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            path = Path(thumb_path)
+            if not path.is_file():
+                return None
+            raw_image = QImage()
+            if not raw_image.loadFromData(path.read_bytes()):
+                return None
+            scaled = cover_crop(raw_image, width, height)
+            if scaled.isNull():
+                return None
+            pm = QPixmap.fromImage(scaled)
+            self._compose_thumb_cache[key] = pm
+            return pm
+        except Exception:
+            log.debug("Failed to load compose thumbnail: %s", thumb_path, exc_info=True)
+            return None
+
+    def _update_compose_pose_badge(self) -> None:
+        entry = self._pinned_pose_entry
+        if entry is None:
+            return
+        self.compose_pose_name_label.setText(entry.stem)
+        self.compose_pose_name_label.setToolTip(entry.rel_path)
+        pm = self._load_small_thumb_pixmap(entry.thumbnail_path, 28, 38)
+        if pm is not None:
+            self.compose_pose_thumb.setPixmap(pm)
+            self.compose_pose_thumb.setText("")
+        else:
+            self.compose_pose_thumb.clear()
+            self.compose_pose_thumb.setText("—")
+
+    def pin_current_entry_for_compose(self) -> bool:
+        if self.current_entry is None:
+            return False
+        entry = self.current_entry
+        pose_text = self._get_entry_text_for_compose(entry)
+        self._pinned_pose_entry = entry
+        self._compose_slots = detect_initial_slots(pose_text)
+        self._compose_active_index = 0
+        self._update_compose_pose_badge()
+        self._rebuild_compose_slot_cards()
+        self.compose_dock.show()
+        self.compose_dock_divider.show()
+        self._update_pin_controls_state()
+        self._refresh_compose_preview()
+        self.show_toast(
+            i18n.tr("ポーズを固定しました: {card}（{count}枠）").format(
+                card=entry.stem,
+                count=len(self._compose_slots),
+            )
+        )
+        return True
+
+    def replace_pinned_pose_with_current(self) -> bool:
+        if self.current_entry is None or self._pinned_pose_entry is None:
+            return False
+        self._pinned_pose_entry = self.current_entry
+        self._update_compose_pose_badge()
+        self._update_pin_controls_state()
+        self._refresh_compose_preview()
+        self.show_toast(
+            i18n.tr("固定ポーズを差し替えました: {card}").format(
+                card=self.current_entry.stem,
+            )
+        )
+        return True
+
+    def unpin_compose_pose(self) -> None:
+        self._pinned_pose_entry = None
+        self._compose_slots = []
+        self._compose_active_index = 0
+        self._clear_compose_slot_widgets()
+        self.compose_dock.hide()
+        self.compose_dock_divider.hide()
+        self._update_pin_controls_state()
+        self._update_copy_buttons_state()
+
+    def _refresh_compose_dock_after_reload(self) -> None:
+        if self._pinned_pose_entry is None:
+            return
+        refreshed_pose = self.entry_by_path.get(self._pinned_pose_entry.abs_path)
+        if refreshed_pose is not None:
+            self._pinned_pose_entry = refreshed_pose
+        self._update_compose_pose_badge()
+        for slot in self._compose_slots:
+            if not slot.char_abs_path:
+                continue
+            refreshed_char = self.entry_by_path.get(slot.char_abs_path)
+            if refreshed_char is not None:
+                slot.char_label = refreshed_char.stem
+                slot.char_thumb_path = refreshed_char.thumbnail_path or ""
+                slot.char_text = self._get_entry_text_for_compose(refreshed_char)
+        self._rebuild_compose_slot_cards()
+        self._update_pin_controls_state()
+        self._refresh_compose_preview()
+
+    def _clear_compose_slot_widgets(self) -> None:
+        layout = getattr(self, "compose_slots_layout", None)
+        if layout is not None:
+            while layout.count():
+                item = layout.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.deleteLater()
+        self._compose_slot_widgets.clear()
+
+    def _apply_compose_slot_card_style(self, card: QFrame, active: bool) -> None:
+        if active:
+            card.setStyleSheet(f"""
+                _ComposeSlotCard {{
+                    background: {theme.SELECTED};
+                    border: 1.5px solid {theme.ACCENT};
+                    border-radius: {theme.RADIUS_CONTROL}px;
+                }}
+            """)
+        else:
+            card.setStyleSheet(f"""
+                _ComposeSlotCard {{
+                    background: {theme.APP_BG};
+                    border: 1px solid {theme.BORDER};
+                    border-radius: {theme.RADIUS_CONTROL}px;
+                }}
+                _ComposeSlotCard:hover {{
+                    border-color: {theme.BORDER_STRONG};
+                }}
+            """)
+
+    def _update_active_slot_highlight(self) -> None:
+        for idx, widgets in enumerate(self._compose_slot_widgets):
+            is_active = idx == self._compose_active_index
+            self._apply_compose_slot_card_style(widgets["card"], is_active)
+            badge = widgets.get("active_badge")
+            if badge is not None:
+                badge.setVisible(is_active)
+
+    def _update_compose_slots_heading(self) -> None:
+        heading = getattr(self, "compose_slots_heading", None)
+        if heading is None:
+            return
+        total = len(self._compose_slots)
+        assigned = sum(1 for slot in self._compose_slots if slot.char_abs_path)
+        heading.setText(
+            i18n.tr("② キャラクター（{assigned}/{total}人）").format(
+                assigned=assigned,
+                total=total,
+            )
+        )
+
+    def _select_compose_slot(self, index: int) -> None:
+        if 0 <= index < len(self._compose_slots):
+            self._compose_active_index = index
+            self._update_active_slot_highlight()
+
+    def _rebuild_compose_slot_cards(self) -> None:
+        self._clear_compose_slot_widgets()
+        if not self._compose_slots:
+            return
+        if self._compose_active_index >= len(self._compose_slots):
+            self._compose_active_index = max(0, len(self._compose_slots) - 1)
+
+        self._compose_updating_ui = True
+        try:
+            for idx, slot in enumerate(self._compose_slots):
+                card = _ComposeSlotCard(idx)
+                card.setMinimumWidth(0)
+                card.clicked.connect(self._select_compose_slot)
+                card_layout = QHBoxLayout(card)
+                card_layout.setContentsMargins(5, 5, 5, 5)
+                card_layout.setSpacing(6)
+
+                thumb_label = QLabel()
+                thumb_label.setFixedSize(36, 48)
+                thumb_label.setAlignment(Qt.AlignCenter)
+                thumb_label.setStyleSheet(
+                    f"background: {theme.PANEL_SIDE}; border: 1px solid {theme.BORDER};"
+                    f" border-radius: 3px; color: {theme.TEXT_SUBTLE}; font-size: {theme.SMALL_SIZE - 1}px;"
+                )
+                pm = self._load_small_thumb_pixmap(slot.char_thumb_path, 36, 48) if slot.char_abs_path else None
+                if pm is not None:
+                    thumb_label.setPixmap(pm)
+                    thumb_label.setText("")
+                else:
+                    thumb_label.setText(i18n.tr("未設定"))
+                card_layout.addWidget(thumb_label, 0)
+
+                right_col = QVBoxLayout()
+                right_col.setContentsMargins(0, 0, 0, 0)
+                right_col.setSpacing(2)
+
+                top_row = QHBoxLayout()
+                top_row.setContentsMargins(0, 0, 0, 0)
+                top_row.setSpacing(3)
+                role_combo = NoWheelComboBox()
+                role_combo.setProperty("i18n_skip", True)
+                role_combo.setMinimumWidth(0)
+                role_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                role_combo.setStyleSheet(self._compose_role_combo_style)
+                for preset in ROLE_PRESETS:
+                    role_combo.addItem(i18n.tr(preset.label), preset.key)
+                if role_combo.findData(slot.role) < 0:
+                    role_combo.addItem(i18n.tr(slot.label), slot.role)
+                r_idx = role_combo.findData(slot.role)
+                role_combo.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+                role_combo.currentIndexChanged.connect(
+                    lambda c_idx, s_idx=idx, c=role_combo: self._on_compose_slot_role_changed(s_idx, c, c_idx)
+                )
+
+                active_badge = QLabel(i18n.tr("◀ セット先"))
+                active_badge.setStyleSheet(
+                    f"color: {theme.ACCENT_TEXT}; font-size: {theme.SMALL_SIZE - 1}px; font-weight: 600;"
+                    " background: transparent; border: none;"
+                )
+                active_badge.setVisible(idx == self._compose_active_index)
+
+                clear_btn = QPushButton("✕")
+                clear_btn.setFixedSize(20, 20)
+                clear_btn.setStyleSheet(self._compose_icon_btn_style)
+                clear_btn.setToolTip(i18n.tr("割当を解除（未割当のときは枠を削除）"))
+                clear_btn.clicked.connect(
+                    lambda _checked=False, s_idx=idx: self._clear_or_remove_compose_slot(s_idx)
+                )
+                top_row.addWidget(role_combo, 1)
+                top_row.addWidget(active_badge, 0)
+                top_row.addWidget(clear_btn, 0)
+                right_col.addLayout(top_row)
+
+                char_label = QLabel(
+                    slot.char_label if slot.char_label else i18n.tr("未設定（一覧でダブルクリック）")
+                )
+                char_label.setMinimumWidth(0)
+                char_label.setWordWrap(False)
+                char_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+                char_label.setToolTip(slot.char_label or i18n.tr("未設定（一覧でダブルクリック）"))
+                char_color = theme.TEXT if slot.char_label else theme.TEXT_SUBTLE
+                char_label.setStyleSheet(
+                    f"color: {char_color}; font-size: {theme.SMALL_SIZE}px; background: transparent; border: none;"
+                )
+                right_col.addWidget(char_label)
+
+                appear_check = QCheckBox(i18n.tr("外見のみ"))
+                appear_check.setChecked(bool(slot.appearance_only))
+                appear_check.setToolTip(i18n.tr("キャラ側の衣装記述を外して外見だけ差し込む"))
+                appear_check.setStyleSheet(
+                    f"QCheckBox {{ color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE}px; spacing: 3px; background: transparent; }}"
+                )
+                appear_check.toggled.connect(
+                    lambda checked, s_idx=idx: self._on_compose_slot_appearance_toggled(s_idx, checked)
+                )
+                right_col.addWidget(appear_check)
+
+                card_layout.addLayout(right_col, 1)
+                self._apply_compose_slot_card_style(card, idx == self._compose_active_index)
+                self.compose_slots_layout.addWidget(card)
+                self._compose_slot_widgets.append(
+                    {
+                        "card": card,
+                        "thumb": thumb_label,
+                        "role_combo": role_combo,
+                        "active_badge": active_badge,
+                        "char_label": char_label,
+                        "appearance_check": appear_check,
+                        "clear_button": clear_btn,
+                    }
+                )
+        finally:
+            self._compose_updating_ui = False
+        self._update_compose_slots_heading()
+
+    def _on_compose_slot_role_changed(self, slot_index: int, combo: QComboBox, combo_index: int) -> None:
+        if self._compose_updating_ui or not (0 <= slot_index < len(self._compose_slots)):
+            return
+        role_key = str(combo.itemData(combo_index) or "")
+        if not role_key:
+            return
+        self._compose_slots[slot_index] = apply_role_to_slot(self._compose_slots[slot_index], role_key)
+        self._refresh_compose_preview()
+
+    def _on_compose_slot_appearance_toggled(self, slot_index: int, checked: bool) -> None:
+        if self._compose_updating_ui or not (0 <= slot_index < len(self._compose_slots)):
+            return
+        self._compose_slots[slot_index].appearance_only = bool(checked)
+        self._refresh_compose_preview()
+
+    def _clear_or_remove_compose_slot(self, slot_index: int) -> None:
+        if not (0 <= slot_index < len(self._compose_slots)):
+            return
+        slot = self._compose_slots[slot_index]
+        if slot.char_abs_path:
+            slot.char_abs_path = ""
+            slot.char_label = ""
+            slot.char_text = ""
+            slot.char_thumb_path = ""
+            slot.appearance_only = False
+            self._compose_active_index = slot_index
+        elif len(self._compose_slots) > 1:
+            self._compose_slots.pop(slot_index)
+            self._compose_active_index = min(self._compose_active_index, len(self._compose_slots) - 1)
+        self._rebuild_compose_slot_cards()
+        self._refresh_compose_preview()
+
+    def add_compose_slot(self, gender: str) -> None:
+        if self._pinned_pose_entry is None:
+            return
+        role_key = next_role_for_gender(self._compose_slots, gender)
+        self._compose_slots.append(make_pose_slot(role_key))
+        self._compose_active_index = len(self._compose_slots) - 1
+        self._rebuild_compose_slot_cards()
+        self._refresh_compose_preview()
+
+    def _advance_active_compose_slot(self, just_filled_index: int) -> None:
+        total = len(self._compose_slots)
+        if total == 0:
+            self._compose_active_index = 0
+            return
+        # 次以降の空き枠を優先してフォーカス移動
+        for offset in range(1, total + 1):
+            candidate = (just_filled_index + offset) % total
+            if not self._compose_slots[candidate].char_abs_path:
+                self._compose_active_index = candidate
+                return
+        self._compose_active_index = (just_filled_index + 1) % total
+
+    def assign_entry_to_compose_slot(self, slot_index: int, entry: WildcardEntry, *, advance: bool = False) -> bool:
+        if self._pinned_pose_entry is None or not (0 <= slot_index < len(self._compose_slots)):
+            return False
+        if entry.abs_path == self._pinned_pose_entry.abs_path:
+            return False
+        slot = self._compose_slots[slot_index]
+        slot.char_abs_path = entry.abs_path
+        slot.char_label = entry.stem
+        slot.char_text = self._get_entry_text_for_compose(entry)
+        slot.char_thumb_path = entry.thumbnail_path or ""
+        if advance:
+            self._advance_active_compose_slot(slot_index)
+        else:
+            self._compose_active_index = slot_index
+        self._rebuild_compose_slot_cards()
+        self._refresh_compose_preview()
+        self.show_toast(
+            i18n.tr("{slot} に {card} をセットしました").format(
+                slot=i18n.tr(slot.label),
+                card=entry.stem,
+            )
+        )
+        return True
+
+    def assign_current_entry_to_active_slot(self) -> bool:
+        if self.current_entry is None or self._pinned_pose_entry is None:
+            return False
+        return self.assign_entry_to_compose_slot(
+            self._compose_active_index,
+            self.current_entry,
+            advance=True,
+        )
+
+    def _on_card_clicked_for_compose(self, index: QModelIndex) -> None:
+        if self._pinned_pose_entry is None or not self.compose_quick_assign_check.isChecked():
+            return
+        # 複数選択操作（Ctrl/Shift/複数選択状態）を妨げない
+        if QApplication.queryKeyboardModifiers() & (Qt.ControlModifier | Qt.ShiftModifier):
+            return
+        selection_model = self.card_view.selectionModel()
+        if selection_model is not None and len(selection_model.selectedIndexes()) > 1:
+            return
+        entry = self.list_model.entry_at(index)
+        if entry is None or entry.abs_path == self._pinned_pose_entry.abs_path:
+            return
+        self.assign_entry_to_compose_slot(self._compose_active_index, entry, advance=True)
+
+    def randomize_compose_slots_from_visible(self) -> int:
+        if self._pinned_pose_entry is None or not self._compose_slots:
+            return 0
+        pinned_path = self._pinned_pose_entry.abs_path
+        pool = [
+            entry
+            for entry in self.filtered_entries
+            if entry.abs_path != pinned_path
+            and not entry_lost_loras(entry.lora_names, self._lost_lora_names)
+        ]
+        if not pool:
+            self.show_toast(i18n.tr("抽選できる表示中カードがありません"))
+            return 0
+        pick_count = min(len(pool), len(self._compose_slots))
+        picked = random.sample(pool, pick_count)
+        for idx, slot in enumerate(self._compose_slots):
+            if idx < len(picked):
+                entry = picked[idx]
+                slot.char_abs_path = entry.abs_path
+                slot.char_label = entry.stem
+                slot.char_text = self._get_entry_text_for_compose(entry)
+                slot.char_thumb_path = entry.thumbnail_path or ""
+            else:
+                slot.char_abs_path = ""
+                slot.char_label = ""
+                slot.char_text = ""
+                slot.char_thumb_path = ""
+        self._rebuild_compose_slot_cards()
+        self._refresh_compose_preview()
+        self.show_toast(
+            i18n.tr("表示中一覧から {count} 件を割り当てました").format(count=pick_count)
+        )
+        return pick_count
+
+    def _build_compose_result(self) -> ComposeResult | None:
+        if self._pinned_pose_entry is None:
+            return None
+        pose_text = self._get_entry_text_for_compose(self._pinned_pose_entry)
+        angle = self._current_angle_key()
+        expression = self._current_expression_key()
+        mod_result = apply_modifiers(pose_text, angle=angle, expression=expression)
+        return compose_prefix_prompt(mod_result.text, self._compose_slots)
+
+    def _refresh_compose_preview(self) -> None:
+        dock = getattr(self, "compose_dock", None)
+        if dock is None or self._pinned_pose_entry is None:
+            return
+        result = self._build_compose_result()
+        if result is None:
+            return
+        if result.assigned_count == 0:
+            self.compose_preview_status_label.setText(
+                i18n.tr("一覧でキャラをダブルクリック（または「キャラクターをセット」）すると文頭へ合成されます")
+            )
+        else:
+            status_parts = [
+                i18n.tr("キャラ {assigned}/{total}人").format(
+                    assigned=result.assigned_count,
+                    total=result.total_slots,
+                )
+            ]
+            if result.merged_loras:
+                status_parts.append(
+                    i18n.tr("LoRA {count}件").format(count=len(result.merged_loras))
+                )
+            self.compose_preview_status_label.setText(" ・ ".join(status_parts))
+        self.compose_preview_edit.setPlainText(result.text)
+
+        if result.merged_loras:
+            self.compose_copy_with_lora_button.setText(i18n.tr("LoRAありで合成コピー"))
+            self.compose_copy_without_lora_button.setText(i18n.tr("LoRAなしで合成コピー"))
+            self.compose_copy_with_lora_button.show()
+            self.compose_copy_without_lora_button.show()
+        else:
+            self.compose_copy_with_lora_button.setText(i18n.tr("合成プロンプトをコピー"))
+            self.compose_copy_with_lora_button.show()
+            self.compose_copy_without_lora_button.hide()
+
+    def copy_composed_prompt(self, include_lora: bool = True) -> list[str]:
+        if self._pinned_pose_entry is None:
+            return []
+        result = self._build_compose_result()
+        if result is None:
+            return []
+        has_lora = bool(result.merged_loras)
+        out_text = result.text if include_lora else result.text_without_lora
+        QApplication.clipboard().setText(out_text, QClipboard.Clipboard)
+        missing = self._missing_copy_lora_names(out_text) if (include_lora and has_lora) else []
+
+        count_label = i18n.tr("キャラ {assigned}/{total}").format(
+            assigned=result.assigned_count,
+            total=result.total_slots,
+        )
+        if missing:
+            shown = "、".join(missing[:3]) + ("…" if len(missing) > 3 else "")
+            self.statusBar().showMessage(
+                f"合成コピーしました（LoRAあり）／実在しないLoRA {len(missing)}件: {shown}"
+                f"　※「LoRAなし」でコピーすると安全です（{count_label}）",
+                8000,
+            )
+            self.show_toast(f"LoRAが見つかりません（削除済み）\n{shown}", 5000)
+        elif has_lora:
+            lora_tag = "LoRAあり" if include_lora else "LoRAなし"
+            self.statusBar().showMessage(f"合成コピーしました（{lora_tag} / {count_label}）", 3000)
+            self.show_toast(f"合成コピーしました（{lora_tag} / {count_label}）")
+        else:
+            msg = f"合成コピーしました（{count_label}）"
+            self.statusBar().showMessage(msg, 3000)
+            self.show_toast(msg)
+        return missing
 
     def _refresh_modifier_preview(self) -> None:
         container = getattr(self, "modifier_preview_container", None)

@@ -1,28 +1,62 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import logging
 import os
+import random
+import re
 import tempfile
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import QThread, Qt, QEvent, QObject, Signal, Slot, QTimer
-from PySide6.QtGui import QCloseEvent, QPixmap, QKeySequence, QFont
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QObject,
+    QRect,
+    QSize,
+    QThread,
+    QTimer,
+    Qt,
+    Signal,
+    Slot,
+)
+from PySide6.QtGui import QCloseEvent, QColor, QFont, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton,
-    QPlainTextEdit, QRadioButton, QScrollArea, QSplitter, QTabWidget,
-    QVBoxLayout, QWidget, QDialog, QMenu,
-    QSizePolicy,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QListView, QListWidget, QMenu, QMessageBox, QPushButton,
+    QPlainTextEdit, QRadioButton, QScrollArea, QSizePolicy, QSplitter, QStyle,
+    QStyledItemDelegate, QTabWidget, QVBoxLayout, QWidget, QDialog,
 )
 
-from . import theme
+from . import i18n, theme
 from .api import ThumbnailApiClient
 from .models import AppSettings, WildcardEntry
-from .repository import WildcardRepository, _safe_resolve_path, backup_existing_thumbnail, move_to_trash, safe_replace, thumbnail_backup_destination
+from .repository import (
+    LORA_PATTERN,
+    WildcardRepository,
+    _safe_resolve_path,
+    backup_existing_thumbnail,
+    move_to_trash,
+    safe_replace,
+    thumbnail_backup_destination,
+)
 from .single_thumbnail_worker import SingleThumbnailWorker
 from .tag_editor import FlowLayout, TagEditorWidget
 from .thumbnail_model import lora_name_key
+from .thumbnail_presets import (
+    PRESET_MODE_AUTO,
+    PRESET_ORDER,
+    THUMBNAIL_PRESETS,
+    load_thumbnail_characters,
+    resolve_preset_for_entry,
+)
+from .widgets import NoWheelComboBox
+from .workers import UnmadeWildcardScanWorker
+
+log = logging.getLogger(__name__)
 
 # サムネイル生成時の一時プレビューディレクトリ名
 PREVIEW_THUMB_SUBDIR = "_preview_thumbs"
@@ -35,6 +69,8 @@ UI_CONTROL_OUTER_HEIGHT = theme.INPUT_HEIGHT        # 36
 
 class _FolderPicker(QWidget):
     """パス入力 + 参照ボタンの複合ウィジェット"""
+
+    folder_picked = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -55,6 +91,7 @@ class _FolderPicker(QWidget):
         path = QFileDialog.getExistingDirectory(self, "フォルダを選択", self._edit.text())
         if path:
             self._edit.setText(path)
+            self.folder_picked.emit(path)
 
     def currentText(self) -> str:
         return self._edit.text().strip()
@@ -213,100 +250,185 @@ class LoraCardWidget(QWidget):
         p.restore()
 
 
-class _LoraScanWorker(QObject):
-    """バックグラウンドでLoRAフォルダをスキャンして未作成LoRA一覧を返すワーカー"""
+class _ClickableThumbLabel(QLabel):
+    """クリックで画像選択ダイアログを開けるサムネイル表示ラベル。"""
 
-    finished = Signal(list)
-    failed = Signal(str)
+    clicked = Signal()
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class _LoraScanWorker(UnmadeWildcardScanWorker):
+    """バックグラウンドでLoRAフォルダを高速走査するワーカー（os.scandir共通化）。"""
 
     def __init__(self, lora_root: str, haystack: set[str]):
-        super().__init__()
-        self.lora_root = lora_root
-        self.haystack = {lora_name_key(h) for h in haystack if lora_name_key(h)}
-        self._cancelled = False
+        super().__init__(lora_root, haystack, known_keys=haystack)
 
-    def cancel(self):
-        self._cancelled = True
 
-    @staticmethod
-    def _find_preview(directory: Path, stem: str) -> Path | None:
-        for ext in [".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".png", ".jpg", ".jpeg", ".webp"]:
-            candidate = directory / f"{stem}{ext}"
-            if candidate.exists():
-                return candidate
+class _UnmadeLoraListModel(QAbstractListModel):
+    """数千件の LoRA でも QWidget を大量生成しない軽量リストモデル。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.items: list[dict] = []
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        if parent.isValid():
+            return 0
+        return len(self.items)
+
+    def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
+        if not index.isValid() or not (0 <= index.row() < len(self.items)):
+            return None
+        item = self.items[index.row()]
+        if role == Qt.DisplayRole:
+            return item.get("name", "")
+        if role == Qt.ToolTipRole:
+            bm = str(item.get("base_model", "") or "Unknown")
+            return f"{item.get('name', '')}\n[{bm}]"
+        if role == Qt.UserRole:
+            return item
         return None
 
-    @staticmethod
-    def _load_json_dict(path: Path) -> dict:
-        if not path.exists():
-            return {}
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+    def set_items(self, items: list[dict]) -> None:
+        self.beginResetModel()
+        self.items = list(items)
+        self.endResetModel()
 
-    @Slot()
-    def run(self):
-        try:
-            lora_root = Path(self.lora_root)
-            if not lora_root.exists():
-                self.finished.emit([])
-                return
-            results = []
-            for safetensors in lora_root.rglob("*.safetensors"):
-                if self._cancelled:
-                    break
-                stem = safetensors.stem
-                if lora_name_key(stem) in self.haystack:
-                    continue
-                preview = self._find_preview(safetensors.parent, stem)
-                cm_data = self._load_json_dict(safetensors.parent / f"{stem}.cm-info.json")
-                civitai_data = {} if cm_data else self._load_json_dict(safetensors.parent / f"{stem}.civitai.info")
-                raw_words = cm_data.get("TrainedWords")
-                if raw_words is None:
-                    raw_words = civitai_data.get("trainedWords")
-                trained_words = [str(w) for w in raw_words if w] if isinstance(raw_words, list) else []
-                civitai_model = civitai_data.get("model")
-                model_name = str(
-                    cm_data.get("ModelName")
-                    or (civitai_model.get("name", "") if isinstance(civitai_model, dict) else "")
+    def item_at(self, index: QModelIndex) -> dict | None:
+        if not index.isValid() or not (0 <= index.row() < len(self.items)):
+            return None
+        return self.items[index.row()]
+
+
+class _UnmadeLoraDelegate(QStyledItemDelegate):
+    """可視領域の LoRA カードだけを描画するデリゲート（LRU サムネキャッシュ付き）。"""
+
+    CARD_W = LoraCardWidget.CARD_W
+    CARD_H = LoraCardWidget.CARD_H
+    THUMB_SIZE = LoraCardWidget.THUMB_SIZE
+    _CACHE_MAX = 256
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pixmap_cache: OrderedDict[str, QPixmap | None] = OrderedDict()
+
+    def clear_cache(self) -> None:
+        self._pixmap_cache.clear()
+
+    def sizeHint(self, option, index: QModelIndex) -> QSize:
+        return QSize(self.CARD_W, self.CARD_H)
+
+    def _get_pixmap(self, preview: str | None) -> QPixmap | None:
+        if not preview:
+            return None
+        if preview in self._pixmap_cache:
+            self._pixmap_cache.move_to_end(preview)
+            return self._pixmap_cache[preview]
+        px: QPixmap | None = None
+        if os.path.isfile(preview):
+            raw = QPixmap(preview)
+            if not raw.isNull():
+                px = raw.scaled(
+                    self.THUMB_SIZE,
+                    self.THUMB_SIZE,
+                    Qt.KeepAspectRatio,
+                    Qt.SmoothTransformation,
                 )
-                base_model = str(cm_data.get("BaseModel") or civitai_data.get("baseModel") or "Unknown")
-                results.append({
-                    "path": str(safetensors),
-                    "name": stem,
-                    "preview": str(preview) if preview else None,
-                    "trained_words": trained_words,
-                    "model_name": model_name,
-                    "base_model": base_model,
-                })
-            self.finished.emit(results)
-        except Exception as exc:
-            self.failed.emit(str(exc))
+        self._pixmap_cache[preview] = px
+        while len(self._pixmap_cache) > self._CACHE_MAX:
+            self._pixmap_cache.popitem(last=False)
+        return px
+
+    def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
+        item = index.data(Qt.UserRole)
+        if not isinstance(item, dict):
+            return
+        r = option.rect
+        hovered = bool(option.state & QStyle.State_MouseOver)
+        selected = bool(option.state & QStyle.State_Selected)
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        bg_color = QColor(theme.SELECTED if selected else (theme.HOVER_BG if hovered else theme.CARD_BG))
+        border_color = QColor(theme.ACCENT if selected else theme.BORDER)
+        painter.setBrush(bg_color)
+        painter.setPen(QPen(border_color, 1))
+        painter.drawRoundedRect(r.adjusted(0, 0, -1, -1), theme.RADIUS_CARD, theme.RADIUS_CARD)
+
+        thumb_rect = QRect(r.x() + 5, r.y() + 5, self.THUMB_SIZE, self.THUMB_SIZE)
+        px = self._get_pixmap(item.get("preview"))
+        if px is not None and not px.isNull():
+            x = thumb_rect.x() + (self.THUMB_SIZE - px.width()) // 2
+            y = thumb_rect.y() + (self.THUMB_SIZE - px.height()) // 2
+            painter.drawPixmap(x, y, px)
+        else:
+            painter.setBrush(QColor(theme.PANEL_SIDE))
+            painter.setPen(QPen(QColor(theme.BORDER), 1))
+            painter.drawRoundedRect(thumb_rect, 6, 6)
+            painter.setPen(QColor(theme.TEXT_MUTED))
+            painter.setFont(QFont("Yu Gothic UI", 9))
+            painter.drawText(thumb_rect, Qt.AlignCenter, "No img")
+
+        name = str(item.get("name", ""))
+        painter.setPen(QColor(theme.TEXT))
+        painter.setFont(QFont("Yu Gothic UI", 9))
+        name_rect = QRect(r.x() + 4, r.y() + self.THUMB_SIZE + 6, self.CARD_W - 8, 22)
+        elided = painter.fontMetrics().elidedText(name, Qt.ElideRight, name_rect.width())
+        painter.drawText(name_rect, Qt.AlignHCenter | Qt.AlignTop, elided)
+
+        base_model = str(item.get("base_model", "") or "Unknown").strip() or "Unknown"
+        painter.setFont(QFont("Yu Gothic UI", 8, QFont.Bold))
+        fm = painter.fontMetrics()
+        badge_rect = QRect(r.x() + 8, r.y() + 8, fm.horizontalAdvance(base_model) + 10, 16)
+        badge_bg = QColor(LoraCardWidget.base_model_color(base_model))
+        badge_bg.setAlpha(190)
+        painter.setBrush(badge_bg)
+        badge_border = QColor(theme.APP_BG)
+        badge_border.setAlpha(175)
+        painter.setPen(QPen(badge_border, 1))
+        painter.drawRoundedRect(badge_rect, 4, 4)
+        painter.setPen(QColor(theme.TEXT))
+        painter.drawText(badge_rect, Qt.AlignCenter, base_model)
+        painter.restore()
 
 
 class UnmadeLoraGridWidget(QWidget):
-    """未作成LoRAサムネイルグリッドパネル"""
+    """仮想化リスト方式の未作成LoRAサムネイルグリッドパネル。"""
 
     lora_selected = Signal(dict)
     sort_mode_changed = Signal(str)
 
     def __init__(self, items: list[dict], lora_root: str = "",
                  search_haystack: set[str] | None = None,
-                 sort_mode: str = "added_desc", parent=None):
+                 sort_mode: str = "added_desc", parent=None,
+                 *, auto_scan: bool = False):
         super().__init__(parent)
         self._all_items = list(items)
-        self._cards: list[LoraCardWidget] = []
         self._lora_root = lora_root
-        self._search_haystack: set[str] = search_haystack if search_haystack is not None else set()
+        self._search_haystack: set[str] = {
+            lora_name_key(h) for h in (search_haystack or set()) if lora_name_key(h)
+        }
         self._show_all: bool = False
         self._scan_thread: QThread | None = None
         self._scan_worker: _LoraScanWorker | None = None
         self._scan_generation: int = 0
         self._initial_sort_mode = sort_mode
+        self._auto_scan = auto_scan
+        self._model = _UnmadeLoraListModel(self)
+        self._delegate = _UnmadeLoraDelegate(self)
         self._build()
+        if self._auto_scan and self._lora_root:
+            self._status_label.setText(i18n.tr("未作成LoRAを検索中..."))
+            QTimer.singleShot(0, self._rescan_folder)
 
     def _build(self):
         self.setObjectName("unmadeLoraPanel")
@@ -323,13 +445,18 @@ class UnmadeLoraGridWidget(QWidget):
         fr.setSpacing(theme.GAP_PAIR)
         fr.addWidget(QLabel("LoRA:"), 0)
         self._folder_picker = _FolderPicker()
-        self._folder_picker._btn.setMinimumWidth(40)
+        self._folder_picker._edit.setMinimumWidth(60)
+        self._folder_picker._btn.setMinimumWidth(52)
+        self._folder_picker._btn.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         if self._lora_root:
             self._folder_picker.setText(Path(self._lora_root).as_posix())
+        self._folder_picker.folder_picked.connect(lambda _p: self._rescan_folder())
+        self._folder_picker._edit.returnPressed.connect(self._rescan_folder)
         fr.addWidget(self._folder_picker, 1)
         self._btn_rescan = QPushButton("再読込")
         self._btn_rescan.setFixedHeight(UI_BUTTON_OUTER_HEIGHT)
-        self._btn_rescan.setMinimumWidth(56)
+        self._btn_rescan.setMinimumWidth(68)
+        self._btn_rescan.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         self._btn_rescan.clicked.connect(self._rescan_folder)
         fr.addWidget(self._btn_rescan, 0)
         layout.addWidget(folder_row)
@@ -341,7 +468,6 @@ class UnmadeLoraGridWidget(QWidget):
         self._sort_combo.addItem("フォルダ順", "folder")
         self._sort_combo.setFixedHeight(UI_CONTROL_OUTER_HEIGHT)
         self._sort_combo.currentIndexChanged.connect(self._apply_sort)
-        # 前回のソートモードを復元
         idx = self._sort_combo.findData(self._initial_sort_mode)
         if idx >= 0:
             self._sort_combo.setCurrentIndex(idx)
@@ -375,69 +501,97 @@ class UnmadeLoraGridWidget(QWidget):
         self._model_combo.currentIndexChanged.connect(self._apply_filter)
         layout.addWidget(self._model_combo)
 
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._scroll.setStyleSheet(
-            "QScrollArea{background:transparent;border:none}"
+        self._status_label = QLabel("")
+        self._status_label.setWordWrap(True)
+        self._status_label.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE}px; background: transparent; border: none;"
+        )
+        layout.addWidget(self._status_label)
+
+        self._list_view = QListView()
+        self._list_view.setModel(self._model)
+        self._list_view.setItemDelegate(self._delegate)
+        self._list_view.setViewMode(QListView.IconMode)
+        self._list_view.setResizeMode(QListView.Adjust)
+        self._list_view.setMovement(QListView.Static)
+        self._list_view.setWrapping(True)
+        self._list_view.setUniformItemSizes(True)
+        self._list_view.setLayoutMode(QListView.Batched)
+        self._list_view.setBatchSize(32)
+        self._list_view.setSpacing(6)
+        self._list_view.setMouseTracking(True)
+        self._list_view.setFrameShape(QListView.NoFrame)
+        self._list_view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._list_view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._list_view.setStyleSheet(
+            "QListView{background:transparent;border:none}"
             f"QScrollBar:vertical{{background:{theme.APP_BG};width:8px}}"
             f"QScrollBar::handle:vertical{{background:{theme.SURFACE_RAISED};border-radius:4px;min-height:30px}}"
             "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0}"
         )
-        self._grid_widget = QWidget()
-        self._grid_widget.setStyleSheet("background:transparent")
-        self._flow = FlowLayout(self._grid_widget, h_spacing=6, v_spacing=6)
-        self._flow.setContentsMargins(4, 4, 4, 4)
-        self._grid_widget.setLayout(self._flow)
-        self._scroll.setWidget(self._grid_widget)
-        layout.addWidget(self._scroll, 1)
+        self._list_view.clicked.connect(self._on_item_clicked)
+        layout.addWidget(self._list_view, 1)
 
         self._apply_sort()
 
-    def _populate_cards(self):
-        for item in self._all_items:
-            card = LoraCardWidget(item)
-            card.mousePressEvent = lambda ev, d=item, c=card: self._on_click(d, c)
-            self._cards.append(card)
-            self._flow.addWidget(card)
+    def _on_item_clicked(self, index: QModelIndex) -> None:
+        item = self._model.item_at(index)
+        if item is not None:
+            self.lora_selected.emit(item)
 
-    def _on_click(self, item_data: dict, card: LoraCardWidget):
-        self.lora_selected.emit(item_data)
+    def _update_status_label(self, shown_count: int) -> None:
+        if not hasattr(self, "_status_label"):
+            return
+        if self._scan_thread is not None and self._scan_thread.isRunning():
+            self._status_label.setText(i18n.tr("未作成LoRAを検索中..."))
+            return
+        if shown_count == 0 and not self._all_items:
+            cur_root = (
+                self._folder_picker.text() if hasattr(self, "_folder_picker") else self._lora_root
+            ).strip()
+            if not cur_root:
+                self._status_label.setText(i18n.tr("LoRAフォルダ未設定（上の「参照」から選択してください）"))
+                return
+            if not Path(cur_root).is_dir():
+                self._status_label.setText(i18n.tr("LoRAフォルダが見つかりません（上の「参照」から変更してください）"))
+                return
+        if self._show_all:
+            self._status_label.setText(i18n.tr("全LoRA: {count}件").format(count=shown_count))
+        else:
+            self._status_label.setText(i18n.tr("未作成LoRA: {count}件").format(count=shown_count))
 
     def _apply_filter(self, *_):
         q = self._search.text().strip().lower() if hasattr(self, "_search") else ""
         model_filter = ""
         if hasattr(self, "_model_combo"):
             model_filter = (self._model_combo.currentData() or "").strip().lower()
-        for card in self._cards:
-            name = card.item_data.get("name", "").lower()
-            ok_name = (q in name) if q else True
-            ok_model = True
+        filtered: list[dict] = []
+        for item in self._all_items:
+            name = str(item.get("name", "")).lower()
+            if q and q not in name:
+                continue
             if model_filter:
-                ok_model = (str(card.item_data.get("base_model", "") or "Unknown").strip().lower() == model_filter)
-            card.setVisible(ok_name and ok_model)
-        self._grid_widget.adjustSize()
-        self._grid_widget.update()
+                bm = str(item.get("base_model", "") or "Unknown").strip().lower()
+                if bm != model_filter:
+                    continue
+            filtered.append(item)
+        self._model.set_items(filtered)
+        self._update_status_label(len(filtered))
 
     def _apply_sort(self):
-        """プルダウンで選択された並び順で _all_items を並び替え、グリッドを作り直す"""
-        if not hasattr(self, "_sort_combo") or not hasattr(self, "_flow"):
+        """プルダウンで選択された並び順で _all_items を並び替え、モデルを更新する"""
+        if not hasattr(self, "_sort_combo"):
             return
         mode = self._sort_combo.currentData()
         if not mode:
             return
         self._all_items.sort(key=lambda item: self._sort_key(item, mode))
-        self._rebuild_grid()
+        self._apply_filter()
         self.sort_mode_changed.emit(mode)
 
     def _rebuild_grid(self):
-        for card in self._cards:
-            self._flow.removeWidget(card)
-            card.setParent(None)
-            card.deleteLater()
-        self._cards.clear()
-        self._populate_cards()
-        self._apply_filter(self._search.text())
+        self._delegate.clear_cache()
+        self._apply_sort()
 
     def _on_show_all_toggled(self, checked: bool):
         self._show_all = checked
@@ -456,9 +610,12 @@ class UnmadeLoraGridWidget(QWidget):
 
     def _rescan_folder(self):
         lora_root = self._folder_picker.text().strip()
-        if not lora_root:
+        self._lora_root = lora_root
+        if not lora_root or not Path(lora_root).is_dir():
+            self._all_items = []
+            self._model.set_items([])
+            self._update_status_label(0)
             return
-        # 既にスキャンが動いていれば安全に停止・解放してから新規スキャンを開始する
         if self._scan_thread is not None and self._scan_thread.isRunning():
             if not self.stop_scan(timeout_ms=3000):
                 return
@@ -466,6 +623,7 @@ class UnmadeLoraGridWidget(QWidget):
         gen = self._scan_generation
         self._btn_rescan.setEnabled(False)
         self._btn_rescan.setText("読込中...")
+        self._status_label.setText(i18n.tr("未作成LoRAを検索中..."))
         self._scan_thread = QThread(self)
         self._scan_worker = _LoraScanWorker(
             lora_root,
@@ -483,13 +641,14 @@ class UnmadeLoraGridWidget(QWidget):
         if gen is not None and gen != self._scan_generation:
             return
         self._all_items = items
+        self._cleanup_scan(gen)
         self._rebuild_grid()
 
     def _on_rescan_failed(self, message: str, gen: int | None = None):
         if gen is not None and gen != self._scan_generation:
             return
-        self._btn_rescan.setEnabled(True)
-        self._btn_rescan.setText("再読込")
+        self._cleanup_scan(gen)
+        self._status_label.setText(f"検索エラー: {message}")
 
     def _cleanup_scan(self, gen: int | None = None):
         if gen is not None and gen != self._scan_generation:
@@ -507,9 +666,9 @@ class UnmadeLoraGridWidget(QWidget):
 
     def _sort_key(self, item: dict, mode: str):
         if mode == "added_desc":
-            return -self._get_timestamp(item, ("added", "added_at", "created", "created_at", "ctime"), use_ctime=True)
+            return -self._get_timestamp(item, ("ctime", "added", "added_at", "created", "created_at"), use_ctime=True)
         if mode == "modified_desc":
-            return -self._get_timestamp(item, ("modified", "modified_at", "updated", "updated_at", "mtime"), use_ctime=False)
+            return -self._get_timestamp(item, ("mtime", "modified", "modified_at", "updated", "updated_at"), use_ctime=False)
         if mode == "folder":
             return (self._get_folder(item).lower(), (item.get("name", "") or "").lower())
         return (item.get("name", "") or "").lower()
@@ -546,14 +705,15 @@ class UnmadeLoraGridWidget(QWidget):
             ts = self._to_timestamp(item.get(key))
             if ts is not None:
                 return ts
+        # タイムスタンプを持たない旧形式dictが渡された場合のみ stat へフォールバック
         path = item.get("path")
         if path:
             try:
-                p = Path(path)
-                if p.exists():
-                    stat = p.stat()
-                    return getattr(stat, "st_ctime", stat.st_mtime) if use_ctime else stat.st_mtime
-            except Exception:
+                st = os.stat(path)
+                val = getattr(st, "st_ctime", st.st_mtime) if use_ctime else st.st_mtime
+                item["ctime" if use_ctime else "mtime"] = val
+                return val
+            except OSError:
                 pass
         return 0.0
 
@@ -561,10 +721,7 @@ class UnmadeLoraGridWidget(QWidget):
         for i, item in enumerate(self._all_items):
             if item.get("name") == name:
                 self._all_items.pop(i)
-                card = self._cards.pop(i)
-                self._flow.removeWidget(card)
-                card.setParent(None)
-                card.deleteLater()
+                self._apply_filter()
                 break
 
     def is_empty(self) -> bool:
@@ -582,18 +739,21 @@ class CharacterTabContent(QWidget):
     中身（衣装・プロンプト等）は毎回空で初期化される。
     """
 
-    THUMB_MAX_W = 256
-    THUMB_MAX_H = 320
+    THUMB_MAX_W = 200
+    THUMB_MAX_H = 240
 
     def __init__(self, settings: AppSettings, repo: WildcardRepository,
                  api: ThumbnailApiClient, folder_map: dict[str, set[str]],
                  default_root: str = "", parent=None,
                  on_create=None, on_cancel=None, lora_weight_names_provider=None,
-                 before_generation=None, after_generation=None):
+                 before_generation=None, after_generation=None,
+                 base_map: dict[str, str] | None = None):
         super().__init__(parent)
         self._settings = settings
         self._repo = repo
         self._api = api
+        self._base_map = base_map
+        self._builtin_characters: list[dict[str, str]] = load_thumbnail_characters()
         self._lora_weight_names_provider = lora_weight_names_provider
         self._before_generation = before_generation
         self._after_generation = after_generation
@@ -614,6 +774,7 @@ class CharacterTabContent(QWidget):
         self._thumb_gen_row: int | None = None  # 生成開始時点の衣装行（完了時にcurrentRowを使わない）
         self._thumb_gen_target: dict | None = None  # 衣装追加・削除でインデックスがずれても対象を特定する
         self._batch_gen_targets: list[dict] = []
+        self._batch_gen_errors: list[str] = []
 
         # アニメーション
         self._btn_gen: QPushButton | None = None
@@ -624,6 +785,7 @@ class CharacterTabContent(QWidget):
         self._thumb_loading_frames = ["[    ]", "[=   ]", "[==  ]", "[=== ]", "[ ===]", "[  ==]", "[   =]"]
         self._thumb_loading_frame = 0
         self._thumb_loading_active = False
+        self._thumb_loading_message = "サムネイル生成中..."
         self._batch_gen_queue: list[int] = []
         self._batch_gen_active = False
 
@@ -652,7 +814,7 @@ class CharacterTabContent(QWidget):
         hg.setColumnStretch(1, 1)
         hg.setColumnStretch(3, 2)
 
-        lbl_top_name = QLabel("カード名:")
+        lbl_top_name = QLabel(i18n.tr("ファイル名（ベース名）:"))
         lbl_top_name.setStyleSheet(theme.heading())
         hg.addWidget(lbl_top_name, 0, 0)
         self.inp_name = QLineEdit()
@@ -771,11 +933,11 @@ class CharacterTabContent(QWidget):
         det_v.setContentsMargins(10, 8, 10, 10)
         det_v.setSpacing(8)
 
-        lbl_name = QLabel("カード名:")
+        lbl_name = QLabel(i18n.tr("バリエーション名（任意・衣装名など）:"))
         lbl_name.setStyleSheet(theme.heading())
         det_v.addWidget(lbl_name)
         self.inp_cname = QLineEdit()
-        self.inp_cname.setPlaceholderText("省略可")
+        self.inp_cname.setPlaceholderText(i18n.tr("省略可（空欄なら _01 等の連番）"))
         self.inp_cname.setFixedHeight(UI_CONTROL_OUTER_HEIGHT)
         det_v.addWidget(self.inp_cname)
 
@@ -833,14 +995,36 @@ class CharacterTabContent(QWidget):
         """サムネ + LoRA + 生成ボタンのサイドバー"""
         w = QWidget()
         w.setFixedWidth(256)
-        g = QVBoxLayout(w)
+        outer = QVBoxLayout(w)
         # 左隣の QGroupBox（margin-top: 14px）の上辺とプレビュー枠の上端を揃える
-        g.setContentsMargins(0, 14, 0, 0)
+        outer.setContentsMargins(0, 14, 0, 0)
+        outer.setSpacing(8)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("sidebarScrollArea")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none}"
+            "QScrollArea > QWidget > QWidget{background:transparent}"
+            f"QScrollBar:vertical{{background:{theme.APP_BG};width:8px}}"
+            f"QScrollBar::handle:vertical{{background:{theme.SURFACE_RAISED};border-radius:4px;min-height:30px}}"
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0}"
+        )
+
+        body = QWidget()
+        body.setMaximumWidth(244)
+        body.setStyleSheet("background:transparent;")
+        g = QVBoxLayout(body)
+        g.setContentsMargins(0, 0, 10, 0)
         g.setSpacing(8)
 
-        self.thumb = QLabel("サムネイルなし")
+        self.thumb = _ClickableThumbLabel("サムネイルなし")
         self.thumb.setFixedSize(self.THUMB_MAX_W, self.THUMB_MAX_W)
         self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setToolTip(i18n.tr("クリックして画像を選択（またはドロップ）"))
+        self.thumb.clicked.connect(self._pick_thumb)
         self.thumb.setStyleSheet(
             f"background:{theme.PANEL_MAIN};border:1px solid {theme.BORDER};"
             f"border-radius:{theme.RADIUS_CARD}px;color:{theme.TEXT_SUBTLE};"
@@ -862,6 +1046,51 @@ class CharacterTabContent(QWidget):
         lr.addWidget(self.inp_lora)
         g.addWidget(lora_row)
 
+        # モデルプリセット＋内蔵版権キャラ（サムネイル生成＆プロンプト挿入）
+        lbl_preset = QLabel(i18n.tr("モデルプリセット:"))
+        lbl_preset.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE + 1}px;")
+        g.addWidget(lbl_preset)
+        self.cmb_thumb_preset = NoWheelComboBox()
+        self.cmb_thumb_preset.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_thumb_preset.setMinimumContentsLength(8)
+        self.cmb_thumb_preset.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.cmb_thumb_preset.setMinimumWidth(0)
+        self.cmb_thumb_preset.addItem(i18n.tr("既定（API設定）"), "")
+        self.cmb_thumb_preset.addItem(i18n.tr("自動判定"), PRESET_MODE_AUTO)
+        for pid in PRESET_ORDER:
+            preset = THUMBNAIL_PRESETS.get(pid)
+            if preset is not None:
+                self.cmb_thumb_preset.addItem(preset.label, preset.id)
+        g.addWidget(self.cmb_thumb_preset)
+
+        lbl_char = QLabel(i18n.tr("モデル内蔵キャラ（版権）:"))
+        lbl_char.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: {theme.SMALL_SIZE + 1}px;")
+        g.addWidget(lbl_char)
+        char_row = QHBoxLayout()
+        char_row.setContentsMargins(0, 0, 0, 0)
+        char_row.setSpacing(4)
+        self.cmb_builtin_char = NoWheelComboBox()
+        self.cmb_builtin_char.setProperty("i18n_skip", True)
+        self.cmb_builtin_char.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_builtin_char.setMinimumContentsLength(8)
+        self.cmb_builtin_char.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.cmb_builtin_char.setMinimumWidth(0)
+        self.cmb_builtin_char.view().setMinimumWidth(280)
+        self.cmb_builtin_char.addItem(i18n.tr("指定なし"), "")
+        self.cmb_builtin_char.addItem(i18n.tr("ランダム（生成時）"), "__random__")
+        for ch in self._builtin_characters:
+            self.cmb_builtin_char.addItem(ch["label"], ch["tag"])
+        self.btn_insert_builtin_char = QPushButton(i18n.tr("プロンプトへ挿入"))
+        self.btn_insert_builtin_char.setStyleSheet(theme.button("secondary", content_height=26, font_size=theme.SMALL_SIZE))
+        self.btn_insert_builtin_char.setEnabled(False)
+        self.btn_insert_builtin_char.clicked.connect(self._insert_builtin_char_to_prompt)
+        self.cmb_builtin_char.currentIndexChanged.connect(
+            lambda _i: self.btn_insert_builtin_char.setEnabled(bool(self.cmb_builtin_char.currentData()))
+        )
+        char_row.addWidget(self.cmb_builtin_char, 1)
+        g.addLayout(char_row)
+        g.addWidget(self.btn_insert_builtin_char)
+
         self.chk_use_random_wc = QCheckBox("ランダムワイルドカードを使用")
         self.chk_use_random_wc.setChecked(False)
         g.addWidget(self.chk_use_random_wc)
@@ -877,6 +1106,8 @@ class CharacterTabContent(QWidget):
         g.addWidget(self._btn_gen_all)
 
         g.addStretch(1)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
 
         # ダイアログ下部の [キャンセル][作成]（サイズ・見た目はそのまま右列最下部へ）
         if self._dlg_on_create is not None:
@@ -896,7 +1127,7 @@ class CharacterTabContent(QWidget):
             btn_ok.setStyleSheet(theme.button("primary"))
             btn_ok.clicked.connect(self._dlg_on_create)
             brow.addWidget(btn_ok)
-            g.addLayout(brow)
+            outer.addLayout(brow)
         return w
 
     def _make_folder(self, default_root: str = "") -> _FolderPicker:
@@ -910,16 +1141,98 @@ class CharacterTabContent(QWidget):
 
     # ── 衣装管理 ────────────────────────────────────────────────
 
+    def _pick_builtin_char_tag(self) -> str | None:
+        data = str(self.cmb_builtin_char.currentData() or "")
+        if not data:
+            return None
+        if data == "__random__":
+            if not self._builtin_characters:
+                return None
+            return random.choice(self._builtin_characters)["tag"]
+        return data
+
+    def _insert_builtin_char_to_prompt(self) -> None:
+        tag = self._pick_builtin_char_tag()
+        if not tag:
+            return
+        cur = self.inp_prompt.toPlainText().strip()
+        if not cur:
+            self.inp_prompt.setPlainText(tag)
+        elif tag not in cur:
+            self.inp_prompt.setPlainText(f"{tag}, {cur}")
+
+    @staticmethod
+    def _prepend_char_after_loras(prompt: str, char_tag: str) -> str:
+        text = prompt.strip()
+        leading = re.match(r"^(?:\s*<lora:[^>]+>\s*,?\s*)+", text, flags=re.IGNORECASE)
+        if leading:
+            prefix = leading.group(0).rstrip(" ,")
+            rest = text[leading.end():].lstrip(" ,")
+            return f"{prefix}, {char_tag}, {rest}" if rest else f"{prefix}, {char_tag}"
+        return f"{char_tag}, {text}" if text else char_tag
+
+    def _resolve_thumb_generation_params(
+        self,
+        entry: WildcardEntry,
+        prompt: str,
+    ) -> tuple[str, object | None, str | None, str]:
+        preset_mode = str(self.cmb_thumb_preset.currentData() or "")
+        char_tag = self._pick_builtin_char_tag()
+        if preset_mode:
+            preset, _mixed = resolve_preset_for_entry(
+                entry,
+                self._base_map,
+                preset_mode=preset_mode,
+            )
+            return prompt, preset, char_tag, ("builtin" if char_tag else "")
+        effective_prompt = self._prepend_char_after_loras(prompt, char_tag) if char_tag else prompt
+        return effective_prompt, None, None, ""
+
+    def _capture_unlisted_input_if_needed(self) -> bool:
+        """一覧が空のまま右欄に入力されている内容を1件目として安全に取り込む。"""
+        if self._costumes:
+            return False
+        prompt = self.inp_prompt.toPlainText()
+        cname = self.inp_cname.text().strip()
+        if not (prompt.strip() or cname or self._selected_thumbnail_path):
+            return False
+        item: dict = {"name": cname or "1", "prompt": prompt, "tags": []}
+        if self._selected_thumbnail_path:
+            item["thumbnail"] = self._selected_thumbnail_path
+        self._costumes.append(item)
+        self.costume_list.blockSignals(True)
+        self.costume_list.addItem(item["name"])
+        self.costume_list.setCurrentRow(0)
+        self.costume_list.blockSignals(False)
+        self._prev_costume_row = 0
+        self._update_expand_merge_state()
+        return True
+
     def _add_costume(self):
+        if not self._costumes:
+            # 入力済みの内容があれば消さずに1件目として保持する
+            if self._capture_unlisted_input_if_needed():
+                return
+            self._costumes.append({"name": "1", "prompt": "", "tags": []})
+            self.costume_list.addItem("1")
+            self.costume_list.setCurrentRow(0)
+            self._update_expand_merge_state()
+            return
+        self._save_detail()
         n = len(self._costumes) + 1
         self._costumes.append({"name": f"{n}", "prompt": "", "tags": []})
         self.costume_list.addItem(f"{n}")
-        if len(self._costumes) == 1:
-            self.costume_list.setCurrentRow(0)
+        self.costume_list.setCurrentRow(n - 1)
         self._update_expand_merge_state()
 
     def _del_costume(self):
-        if len(self._costumes) <= 1:
+        if not self._costumes:
+            return
+        if len(self._costumes) == 1:
+            self._costumes[0] = {"name": "1", "prompt": "", "tags": []}
+            self._rebuild_costume_list(select_row=0)
+            self._clear_thumb_pixmap()
+            self._update_expand_merge_state()
             return
         row = self.costume_list.currentRow()
         if row < 0:
@@ -949,6 +1262,11 @@ class CharacterTabContent(QWidget):
             self._clear_thumb_pixmap()
 
     def _autosave_current_costume(self):
+        if not self._costumes:
+            if self.inp_prompt.toPlainText().strip():
+                self._capture_unlisted_input_if_needed()
+                self._sync_prompt_to_tags()
+            return
         row = self.costume_list.currentRow()
         if 0 <= row < len(self._costumes):
             self._costumes[row]["prompt"] = self.inp_prompt.toPlainText()
@@ -962,14 +1280,7 @@ class CharacterTabContent(QWidget):
             return
         nm = self.inp_cname.text().strip()
         new_name = f"{row+1}" if not nm else nm
-        old_name = self._costumes[row].get("name", "")
-        # _load_detail() は表示時に先頭の「衣装」を除去しているため、同じ正規化で比較する
-        # （除去しないと、編集せず切り替えただけで毎回「改名」扱いになってしまう）
-        old_name_display = old_name[2:] if old_name.startswith("衣装") else old_name
-        if old_name_display != new_name and self._costumes[row].get("thumbnail"):
-            self._costumes[row]["thumbnail"] = None
-            if self.costume_list.currentRow() == row:
-                self._clear_thumb_pixmap()
+        # バリエーション名を変更してもプレビュー済みサムネイルは消さずに保持する
         self._costumes[row]["name"] = new_name
         self._costumes[row]["prompt"] = self.inp_prompt.toPlainText()
         item = self.costume_list.item(row)
@@ -1168,21 +1479,24 @@ class CharacterTabContent(QWidget):
     def _start_thumb_loading_animation(self, message: str = "サムネイル生成中..."):
         self._thumb_loading_active = True
         self._thumb_loading_frame = 0
+        self._thumb_loading_message = message
         self.thumb.setFixedSize(self.THUMB_MAX_W, self.THUMB_MAX_W)
         self.thumb.setPixmap(QPixmap())
         self._advance_thumb_loading(message)
         self._thumb_loading_timer.start()
 
-    def _advance_thumb_loading(self, message: str = "サムネイル生成中..."):
+    def _advance_thumb_loading(self, message: str | None = None):
         if not self._thumb_loading_active:
             return
+        if message is not None:
+            self._thumb_loading_message = message
         frame = self._thumb_loading_frames[self._thumb_loading_frame % len(self._thumb_loading_frames)]
         self._thumb_loading_frame += 1
         self.thumb.setStyleSheet(
             f"background:{theme.PANEL_MAIN};border:1px solid {theme.BORDER};"
             f"border-radius:{theme.RADIUS_CARD}px;color:{theme.TEXT};font-size:{theme.FONT_SIZE}px;"
         )
-        self.thumb.setText(f"{frame}\n{message}")
+        self.thumb.setText(f"{frame}\n{self._thumb_loading_message}")
 
     def _stop_thumb_loading_animation(self):
         self._thumb_loading_active = False
@@ -1196,11 +1510,12 @@ class CharacterTabContent(QWidget):
     def _gen_thumb(self):
         if self._thumb_thread and self._thumb_thread.isRunning():
             return
-        # 衣装名・プロンプトの変更を先に確定させてから生成する（完了後の改名誤検知によるサムネ消去を防止）
+        self._capture_unlisted_input_if_needed()
+        # バリエーション名・プロンプトの変更を先に確定させてから生成する
         self._save_detail()
         name = self.inp_name.text().strip()
         if not name:
-            QMessageBox.warning(self, "エラー", "ファイル名を入力してください。"); return
+            QMessageBox.warning(self, "エラー", "ファイル名（ベース名）を入力してください。"); return
         folder = self.inp_folder.currentText().strip()
         if not folder:
             QMessageBox.warning(self, "エラー", "保存先を選択してください。"); return
@@ -1217,13 +1532,28 @@ class CharacterTabContent(QWidget):
         lora = self.inp_lora.toPlainText().strip()
         if lora:
             prompt = f"{lora},{prompt}"
-        # プレビュー用サムネは本番の保存先(name.txt)とは別パスに、衣装行(row)で一意化して生成する。
         preview_stem = f"{name}_{row:02d}"
         rel = f"{PREVIEW_THUMB_SUBDIR}/{Path(folder).name}/{preview_stem}.txt"
         abs_path = str(Path(folder) / f"{name}.txt")
-        e = WildcardEntry(rel_path=rel, abs_path=abs_path,
-                          folder=f"{PREVIEW_THUMB_SUBDIR}/{Path(folder).name}", name=f"{preview_stem}.txt", stem=preview_stem,
-                          content=prompt)
+        base_entry = WildcardEntry(
+            rel_path=rel,
+            abs_path=abs_path,
+            folder=f"{PREVIEW_THUMB_SUBDIR}/{Path(folder).name}",
+            name=f"{preview_stem}.txt",
+            stem=preview_stem,
+            content=prompt,
+            lora_names=[m.group(1).strip() for m in LORA_PATTERN.finditer(prompt) if m.group(1).strip()],
+        )
+        effective_prompt, preset, char_tag, char_source = self._resolve_thumb_generation_params(base_entry, prompt)
+        e = WildcardEntry(
+            rel_path=rel,
+            abs_path=abs_path,
+            folder=base_entry.folder,
+            name=base_entry.name,
+            stem=preview_stem,
+            content=effective_prompt,
+            lora_names=[m.group(1).strip() for m in LORA_PATTERN.finditer(effective_prompt) if m.group(1).strip()],
+        )
         import copy
         worker_settings = copy.copy(self._settings)
         worker_settings.thumbnail_random_wildcard = self.chk_use_random_wc.isChecked()
@@ -1236,7 +1566,15 @@ class CharacterTabContent(QWidget):
         self._thumb_thread = QThread(self)
         weight_names = self._lora_weight_names_provider() if worker_settings.thumbnail_random_wildcard and self._lora_weight_names_provider else None
         self._thumb_worker = SingleThumbnailWorker(
-            self._repo.db_path, worker_settings, e, weight_names, self._api, preview_only=True
+            self._repo.db_path,
+            worker_settings,
+            e,
+            weight_names,
+            self._api,
+            preview_only=True,
+            preset=preset,
+            character_tag=char_tag,
+            character_source=char_source,
         )
         self._thumb_worker.moveToThread(self._thumb_thread)
         self._thumb_thread.started.connect(self._thumb_worker.run)
@@ -1247,15 +1585,17 @@ class CharacterTabContent(QWidget):
     def _gen_all_thumbs(self):
         if self._thumb_thread and self._thumb_thread.isRunning():
             return
+        self._capture_unlisted_input_if_needed()
         self._save_detail()
         name = self.inp_name.text().strip()
         if not name:
-            QMessageBox.warning(self, "エラー", "ファイル名を入力してください。"); return
+            QMessageBox.warning(self, "エラー", "ファイル名（ベース名）を入力してください。"); return
         folder = self.inp_folder.currentText().strip()
         if not folder:
             QMessageBox.warning(self, "エラー", "保存先を選択してください。"); return
         self._batch_gen_targets = [c for c in self._costumes if c.get("prompt", "").strip()]
         self._batch_gen_queue = [i for i, c in enumerate(self._costumes) if c.get("prompt", "").strip()]
+        self._batch_gen_errors = []
         if not self._batch_gen_targets:
             QMessageBox.warning(self, "エラー", "プロンプトが入力されたカードがありません。"); return
         if self._before_generation is not None and not self._before_generation():
@@ -1274,6 +1614,8 @@ class CharacterTabContent(QWidget):
         while self._batch_gen_targets and self._batch_gen_targets[0] not in self._costumes:
             self._batch_gen_targets.pop(0)
         if not self._batch_gen_targets:
+            errors = list(self._batch_gen_errors)
+            self._batch_gen_errors = []
             self._batch_gen_queue = []
             self._batch_gen_active = False
             self._stop_thumb_loading_animation()
@@ -1281,6 +1623,15 @@ class CharacterTabContent(QWidget):
             self._btn_gen.setEnabled(True)
             self._btn_gen_all.setEnabled(True)
             self._cleanup_thumb()
+            if errors:
+                shown = "\n".join(errors[:10])
+                if len(errors) > 10:
+                    shown += f"\n... 他 {len(errors) - 10} 件"
+                QMessageBox.warning(
+                    self,
+                    i18n.tr("一部のサムネイル生成に失敗しました"),
+                    f"{len(errors)}件の生成に失敗しました:\n\n{shown}",
+                )
             if self._after_generation is not None:
                 self._after_generation()
             return
@@ -1298,10 +1649,25 @@ class CharacterTabContent(QWidget):
         preview_stem = f"{name}_{row:02d}"
         rel = f"{PREVIEW_THUMB_SUBDIR}/{Path(folder).name}/{preview_stem}.txt"
         abs_path = str(Path(folder) / f"{name}.txt")
-        e = WildcardEntry(rel_path=rel, abs_path=abs_path,
-                          folder=f"{PREVIEW_THUMB_SUBDIR}/{Path(folder).name}",
-                          name=f"{preview_stem}.txt", stem=preview_stem,
-                          content=prompt)
+        base_entry = WildcardEntry(
+            rel_path=rel,
+            abs_path=abs_path,
+            folder=f"{PREVIEW_THUMB_SUBDIR}/{Path(folder).name}",
+            name=f"{preview_stem}.txt",
+            stem=preview_stem,
+            content=prompt,
+            lora_names=[m.group(1).strip() for m in LORA_PATTERN.finditer(prompt) if m.group(1).strip()],
+        )
+        effective_prompt, preset, char_tag, char_source = self._resolve_thumb_generation_params(base_entry, prompt)
+        e = WildcardEntry(
+            rel_path=rel,
+            abs_path=abs_path,
+            folder=base_entry.folder,
+            name=base_entry.name,
+            stem=preview_stem,
+            content=effective_prompt,
+            lora_names=[m.group(1).strip() for m in LORA_PATTERN.finditer(effective_prompt) if m.group(1).strip()],
+        )
         import copy
         worker_settings = copy.copy(self._settings)
         worker_settings.thumbnail_random_wildcard = self.chk_use_random_wc.isChecked()
@@ -1310,7 +1676,15 @@ class CharacterTabContent(QWidget):
         self._thumb_thread = QThread(self)
         weight_names = self._lora_weight_names_provider() if worker_settings.thumbnail_random_wildcard and self._lora_weight_names_provider else None
         self._thumb_worker = SingleThumbnailWorker(
-            self._repo.db_path, worker_settings, e, weight_names, self._api, preview_only=True
+            self._repo.db_path,
+            worker_settings,
+            e,
+            weight_names,
+            self._api,
+            preview_only=True,
+            preset=preset,
+            character_tag=char_tag,
+            character_source=char_source,
         )
         self._thumb_worker.moveToThread(self._thumb_thread)
         self._thumb_thread.started.connect(self._thumb_worker.run)
@@ -1334,6 +1708,11 @@ class CharacterTabContent(QWidget):
         self._process_batch_queue()
 
     def _on_batch_thumb_failed(self, message: str):
+        target_name = (
+            self._thumb_gen_target.get("name", "") if isinstance(self._thumb_gen_target, dict) else ""
+        ) or f"#{self._thumb_gen_row}"
+        log.warning("一括サムネイル生成に失敗しました (%s): %s", target_name, message)
+        self._batch_gen_errors.append(f"{target_name}: {message}")
         self._thumb_gen_row = None
         self._thumb_gen_target = None
         self._cleanup_thumb()
@@ -1498,11 +1877,12 @@ class CharacterTabContent(QWidget):
 
     def create_entries(self) -> list[WildcardEntry]:
         """このタブの内容からワイルドカードエントリを作成する。"""
+        self._capture_unlisted_input_if_needed()
         name = self.inp_name.text().strip()
         if not name:
-            QMessageBox.warning(self, "エラー", "カード名を入力してください。"); return []
+            QMessageBox.warning(self, "エラー", "ファイル名（ベース名）を入力してください。"); return []
         if not self._is_valid_filename_part(name):
-            QMessageBox.warning(self, "エラー", "カード名に使用できない文字が含まれています。"); return []
+            QMessageBox.warning(self, "エラー", "ファイル名（ベース名）に使用できない文字が含まれています。"); return []
         folder = self.inp_folder.currentText().strip()
         if not folder:
             QMessageBox.warning(self, "エラー", "保存先を選択してください。"); return []
@@ -1527,7 +1907,7 @@ class CharacterTabContent(QWidget):
                 fname = f"{name}_{i:02d}.txt"
             else:
                 if not self._is_valid_filename_part(cn):
-                    QMessageBox.warning(self, "エラー", f"衣装名に使用できない文字が含まれています: {cn}")
+                    QMessageBox.warning(self, "エラー", f"バリエーション名に使用できない文字が含まれています: {cn}")
                     return created
                 fname = f"{name}_{cn}.txt"
             if lora:
@@ -1586,11 +1966,19 @@ class NewWildcardDialog(QDialog):
                  unmade_items: list[dict] | None = None,
                  custom_tabs: list[dict] | None = None,
                  parent=None, lora_weight_names_provider=None,
-                 before_generation=None, after_generation=None):
+                 before_generation=None, after_generation=None,
+                 known_lora_keys: set[str] | None = None,
+                 base_map: dict[str, str] | None = None,
+                 auto_scan_unmade: bool = False,
+                 show_lora_panel: bool = False):
         super().__init__(parent)
         self._settings = settings
         self._repo = repo
         self._api = api
+        self._known_lora_keys = known_lora_keys
+        self._base_map = base_map
+        self._auto_scan_unmade = bool(auto_scan_unmade)
+        self._has_lora_panel = bool(unmade_items is not None or self._auto_scan_unmade or show_lora_panel)
         self._lora_weight_names_provider = lora_weight_names_provider
         self._before_generation = before_generation
         self._after_generation = after_generation
@@ -1631,12 +2019,19 @@ class NewWildcardDialog(QDialog):
         # 開くたびにタブ・イベントフィルタ・シグナル接続が親(MainWindow)に
         # 積み重なっていく（メモリリーク兼クラッシュ要因）。
         self.setAttribute(Qt.WA_DeleteOnClose, True)
-        if unmade_items is not None:
-            self.setMinimumSize(1400, 700)
-            self.resize(1600, 800)
+        if self._has_lora_panel:
+            min_w, min_h = 1160, 640
+            init_w, init_h = 1560, 800
         else:
-            self.setMinimumSize(1100, 680)
-            self.resize(1280, 760)
+            min_w, min_h = 980, 620
+            init_w, init_h = 1280, 760
+        screen = (parent.screen() if parent is not None else None) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            init_w = max(min_w, min(init_w, avail.width() - 40))
+            init_h = max(min_h, min(init_h, avail.height() - 60))
+        self.setMinimumSize(min_w, min_h)
+        self.resize(init_w, init_h)
         self.setAcceptDrops(True)
         self._apply_style()
         self._build()
@@ -1687,7 +2082,7 @@ class NewWildcardDialog(QDialog):
     def _tab_footer_callbacks(self):
         """各タブ右列下部の [キャンセル][作成] 用コールバック。
         未作成LoRAモードは閉じる(accept)、通常は破棄確認(reject)。"""
-        if self._unmade_items is not None:
+        if self._has_lora_panel:
             on_cancel = self._on_close_clicked
         else:
             on_cancel = self._on_cancel_clicked
@@ -1697,6 +2092,25 @@ class NewWildcardDialog(QDialog):
             "before_generation": self._guarded_before_generation,
             "after_generation": self._guarded_after_generation,
         }
+
+    def _resolve_known_lora_keys(self) -> set[str]:
+        """起動元から渡された正規化キー集合を再利用し、無ければ軽量 SQL のみで取得する。"""
+        if self._known_lora_keys is not None:
+            return {lora_name_key(k) for k in self._known_lora_keys if lora_name_key(k)}
+        keys: set[str] = set()
+        try:
+            with self._repo._connect() as con:
+                for row in con.execute("SELECT stem, lora_names_json FROM entries"):
+                    sk = lora_name_key(row["stem"])
+                    if sk:
+                        keys.add(sk)
+                    for name in json.loads(row["lora_names_json"] or "[]"):
+                        lk = lora_name_key(name)
+                        if lk:
+                            keys.add(lk)
+        except Exception:
+            log.debug("Failed to load lightweight known lora keys", exc_info=True)
+        return keys
 
     def _build(self):
         root = QVBoxLayout(self)
@@ -1711,6 +2125,7 @@ class NewWildcardDialog(QDialog):
         char_tab = CharacterTabContent(
             self._settings, self._repo, self._api, self._folder_map,
             parent=self, lora_weight_names_provider=self._lora_weight_names_provider,
+            base_map=self._base_map,
             **self._tab_footer_callbacks(),
         )
         # 保存先変更時に settings.random_character_root も更新
@@ -1725,6 +2140,7 @@ class NewWildcardDialog(QDialog):
                 self._settings, self._repo, self._api, self._folder_map,
                 default_root=save_path, parent=self,
                 lora_weight_names_provider=self._lora_weight_names_provider,
+                base_map=self._base_map,
                 **self._tab_footer_callbacks(),
             )
             plus_idx = self.tabs.count()
@@ -1733,26 +2149,22 @@ class NewWildcardDialog(QDialog):
         # "+" タブを最後に追加
         self._add_plus_tab()
 
-        # 未作成LoRAモード: スプリッターで左右ペイン構成
-        if self._unmade_items is not None:
+        # 未作成LoRAモード（既存一覧渡し or 非同期自動スキャン or LoRAパネル常時表示）
+        if self._has_lora_panel:
             splitter = QSplitter(Qt.Horizontal)
             splitter.setChildrenCollapsible(False)
             splitter.setHandleWidth(8)
             splitter.setStyleSheet("QSplitter::handle { background: transparent; }")
-            haystack: set[str] = {
-                name.lower()
-                for e in self._repo.load_entries_summary(self._settings)
-                for name in (e.lora_names or [])
-                if name
-            }
+            haystack = self._resolve_known_lora_keys()
             self._unmade_grid = UnmadeLoraGridWidget(
-                self._unmade_items,
+                self._unmade_items or [],
                 lora_root=self._settings.lora_root,
                 search_haystack=haystack,
                 sort_mode=self._settings.lora_sort_mode,
+                auto_scan=(self._unmade_items is None and self._auto_scan_unmade),
             )
             self._unmade_grid.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            self._unmade_grid.setMinimumWidth(310)
+            self._unmade_grid.setMinimumWidth(292)
             self._unmade_grid.setMaximumWidth(380)
             self._unmade_grid.lora_selected.connect(self._on_unmade_lora_clicked)
             self._unmade_grid.sort_mode_changed.connect(self._on_lora_sort_mode_changed)
@@ -1827,6 +2239,7 @@ class NewWildcardDialog(QDialog):
                 self.tabs.setCurrentIndex(0)
                 tab = self._current_tab_content()
             if tab:
+                tab.clear_form()
                 tab.inp_name.setText(lora_name)
                 tab.inp_lora.setPlainText(f"<lora:{lora_name}:1>")
                 self._update_baseline_snapshot()
@@ -2098,6 +2511,7 @@ class NewWildcardDialog(QDialog):
             self._settings, self._repo, self._api, self._folder_map,
             default_root=save_path, parent=self,
             lora_weight_names_provider=self._lora_weight_names_provider,
+            base_map=self._base_map,
             **self._tab_footer_callbacks(),
         )
         plus_idx = count - 1
@@ -2280,12 +2694,15 @@ class NewWildcardDialog(QDialog):
         if entries:
             self.created_entries.extend(entries)
             if self._unmade_grid is not None:
+                had_unmade_item = self._current_unmade_item is not None
                 if self._current_unmade_item:
                     self._unmade_grid.remove_by_name(self._current_unmade_item["name"])
                     self._current_unmade_item = None
                 tab.clear_form()
                 self._update_baseline_snapshot()
-                if self._unmade_grid.is_empty():
+                if had_unmade_item and self._unmade_grid.is_empty():
                     QMessageBox.information(self, "完了", "すべての未作成LoRAの処理が完了しました。")
+                else:
+                    self._show_toast(i18n.tr("作成しました"))
             else:
                 self.accept()

@@ -45,6 +45,7 @@ class B3SettingsMetadataTests(unittest.TestCase):
             "window_width", "window_height", "window_maximized", "splitter_sizes",
             "left_split_sizes", "last_folder", "sort_mode", "sort_key", "sort_order",
             "thumbnail_size", "hide_lost_cards", "lora_sort_mode", "search_history",
+            "thumb_gen_options",
         }
         declared = {f.name for f in fields(AppSettings) if f.metadata.get("store") == "ui"}
         self.assertEqual(declared, expected)

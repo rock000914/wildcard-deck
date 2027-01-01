@@ -328,5 +328,70 @@ class UiAndStartupFixesTests(unittest.TestCase):
             dlg.close()
 
 
+class RepositoryScanPerformanceTests(unittest.TestCase):
+    def test_scan_and_load_summary_avoid_per_file_resolve(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="wd_scan_perf_") as tmp:
+            app_dir = Path(tmp)
+            lib = app_dir / "library" / "wildcards"
+            thumbs = app_dir / "library" / "thumbnails"
+            sub = lib / "Char1"
+            sub_thumb = thumbs / "Char1"
+            sub.mkdir(parents=True)
+            sub_thumb.mkdir(parents=True)
+
+            for i in range(25):
+                (sub / f"card_{i}.txt").write_text(f"<lora:c{i}:1>, card {i}", encoding="utf-8")
+            Image.new("RGB", (32, 48), (120, 130, 140)).save(sub_thumb / "card_0.preview.webp", "WEBP")
+
+            settings = AppSettings.default(app_dir)
+            settings.library_root = str(lib)
+            settings.thumbnail_root = str(thumbs)
+            repo = WildcardRepository(app_dir / "db.sqlite")
+
+            first = repo.scan_library(settings)
+            self.assertEqual(first["scanned"], 25)
+            self.assertEqual(first["updated"], 25)
+            self.assertEqual(first["deleted"], 0)
+
+            orig_resolve = Path.resolve
+            resolve_calls = 0
+
+            def _counting_resolve(self, *args, **kwargs):
+                nonlocal resolve_calls
+                resolve_calls += 1
+                return orig_resolve(self, *args, **kwargs)
+
+            # 変更なし再スキャンはファイル数（25）より大幅に少ない O(1) 回しか resolve しない
+            with patch.object(Path, "resolve", _counting_resolve):
+                second = repo.scan_library(settings)
+            self.assertEqual(second, {"scanned": 25, "updated": 0, "deleted": 0})
+            self.assertLessEqual(resolve_calls, 2)
+
+            # load_entries_summary も行数（25）ではなく library_root の 1 回のみ
+            resolve_calls = 0
+            with patch.object(Path, "resolve", _counting_resolve):
+                summaries = repo.load_entries_summary(settings)
+            self.assertEqual(len(summaries), 25)
+            self.assertLessEqual(resolve_calls, 2)
+
+            # .txt / .wcm.json / サムネイル更新をそれぞれ検出できること
+            c1 = sub / "card_1.txt"
+            c1.write_text("<lora:c1:1>, card 1 updated", encoding="utf-8")
+            st1 = c1.stat()
+            os.utime(c1, (st1.st_atime + 2, st1.st_mtime + 2))
+
+            sc2 = sub / "card_2.txt.wcm.json"
+            sc2.write_text('{"custom_tags": ["favtag"], "is_favorite": false}', encoding="utf-8")
+
+            Image.new("RGB", (32, 48), (200, 50, 50)).save(sub_thumb / "card_3.preview.webp", "WEBP")
+
+            third = repo.scan_library(settings)
+            self.assertEqual(third["scanned"], 25)
+            self.assertEqual(third["updated"], 3)
+            self.assertEqual(third["deleted"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

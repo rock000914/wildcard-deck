@@ -512,8 +512,6 @@ class ThumbnailListModel(QAbstractListModel):
                 self.dataChanged.emit(first, last, [Qt.DecorationRole, Qt.DisplayRole, Qt.SizeHintRole])
             return
         self._stop_all_flips()
-        self._gallery_cache.clear()
-        self._folder_index.clear()
         self.beginResetModel()
         self.entries = list(entries)
         self.row_by_path = {entry.rel_path: index for index, entry in enumerate(self.entries)}

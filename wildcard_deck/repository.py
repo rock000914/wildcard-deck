@@ -517,19 +517,52 @@ class WildcardRepository:
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_entries_rel_path ON entries(rel_path)"
                 )
 
-    def _build_thumbnail_index(self, thumbnail_root: Path) -> set[str]:
-        """サムネイルフォルダ内の全ファイルパスを一度だけ列挙してセットにする。
-        これにより1ファイルごとの exists() 呼び出しを廃止できる。"""
-        index: set[str] = set()
+    def _build_thumbnail_mtime_index(self, thumbnail_root: Path) -> dict[str, float]:
+        """サムネイルフォルダ内の全ファイルと mtime を os.scandir で一括取得する。
+
+        Google Drive 等の仮想ドライブでは 1 ファイルごとの stat() / exists() が非常に遅いため、
+        再帰走査と同時に mtime まで保持して O(1) 参照できるようにする。
+        """
+        index: dict[str, float] = {}
         if not thumbnail_root.exists():
             return index
-        try:
-            for dirpath, _dirs, fnames in os.walk(thumbnail_root):
-                for fname in fnames:
-                    index.add(os.path.normcase(os.path.join(dirpath, fname)))
-        except Exception:
-            log.debug("Failed to walk thumbnail directory", exc_info=True)
+        stack = [str(thumbnail_root)]
+        while stack:
+            current_dir = stack.pop()
+            try:
+                with os.scandir(current_dir) as it:
+                    for dir_entry in it:
+                        try:
+                            if dir_entry.is_dir(follow_symlinks=False):
+                                stack.append(dir_entry.path)
+                            else:
+                                st = dir_entry.stat(follow_symlinks=False)
+                                key = os.path.normcase(os.path.normpath(dir_entry.path))
+                                index[key] = st.st_mtime
+                        except OSError:
+                            continue
+            except OSError:
+                log.debug("Failed to scandir thumbnail directory: %s", current_dir, exc_info=True)
         return index
+
+    def _build_thumbnail_index(self, thumbnail_root: Path) -> set[str]:
+        """後方互換ラッパー（mtime 付き索引のキー集合を返す）。"""
+        return set(self._build_thumbnail_mtime_index(thumbnail_root))
+
+    def _resolve_thumbnail_with_mtime(
+        self,
+        thumb_dir: str,
+        stem: str,
+        thumb_mtime_index: dict[str, float],
+    ) -> tuple[Path | None, float]:
+        """事前構築済み mtime 索引からサムネイル候補パスと mtime を O(1) で返す。"""
+        for extension in THUMBNAIL_EXTENSIONS:
+            for name in (f"{stem}.preview{extension}", f"{stem}{extension}"):
+                candidate = os.path.join(thumb_dir, name)
+                mtime = thumb_mtime_index.get(os.path.normcase(os.path.normpath(candidate)))
+                if mtime is not None:
+                    return Path(candidate), mtime
+        return None, 0.0
 
     def resolve_thumbnail_path_fast(self, thumbnail_root: Path, rel_path: Path, thumb_index: set[str]) -> Path | None:
         """thumb_index（事前構築済みセット）を使って存在確認をO(1)で行う。"""
@@ -543,9 +576,6 @@ class WildcardRepository:
         thumbnail_root = Path(settings.thumbnail_root)
         library_root.mkdir(parents=True, exist_ok=True)
         thumbnail_root.mkdir(parents=True, exist_ok=True)
-        # Use os.walk to avoid building large file lists in memory and to
-        # process files in a single pass. Pass total=0 to progress for
-        # indeterminate progress to avoid a double-pass for counting files.
         profile_start = time.perf_counter()
         self._append_profile("scan_library: start")
 
@@ -557,8 +587,11 @@ class WildcardRepository:
         index = 0
 
         thumb_index_start = time.perf_counter()
-        thumb_index = self._build_thumbnail_index(thumbnail_root)
-        self._append_profile(f"scan_library: thumb_index built count={len(thumb_index)} elapsed={time.perf_counter()-thumb_index_start:.3f}s")
+        thumb_mtime_index = self._build_thumbnail_mtime_index(thumbnail_root)
+        self._append_profile(
+            f"scan_library: thumb_index built count={len(thumb_mtime_index)} "
+            f"elapsed={time.perf_counter()-thumb_index_start:.3f}s"
+        )
 
         with self._connect() as con:
             current_rows = {
@@ -567,16 +600,6 @@ class WildcardRepository:
                     "SELECT abs_path, file_mtime, sidecar_mtime, thumb_mtime FROM entries"
                 )
             }
-            # dir_mtimes.json の読み書きは実質デッドコードだった（スキップ判定が
-            # 実装されておらず pass だった）。M10 修正で完全に削除し、毎回の
-            # os.walk 二回走査も不要にした。
-
-            # Organize DB rows by directory for quick known-paths population
-            current_rows_by_dir: dict[str, list[str]] = {}
-            for abs_p in current_rows.keys():
-                # 【WinError 6 対策】_safe_resolve でラップ
-                parent = _safe_resolve(Path(abs_p).parent)
-                current_rows_by_dir.setdefault(parent, []).append(abs_p)
 
             def _mark_subtree_known(dir_abs: str) -> None:
                 norm_dir = os.path.normcase(dir_abs.rstrip("\\/"))
@@ -591,62 +614,84 @@ class WildcardRepository:
                 for s in (skip_dirs or [])
             ]
 
+            library_root_res = _safe_resolve(library_root)
+            thumb_root_str = str(thumbnail_root)
             walk_start = time.perf_counter()
-            def _walk_error(error: OSError) -> None:
-                failed_dirs.append(Path(error.filename) if error.filename else library_root)
-                log.warning("Library scan skipped inaccessible path: %s", error.filename)
+            visited_dirs: set[str] = set()
+            stack: list[tuple[str, str]] = [(library_root_res, "")]
 
-            for root, dirs, files in os.walk(library_root, onerror=_walk_error):
-                if cancelled:
-                    break
-                # 【WinError 6 対策】_safe_resolve でラップ
-                root_res = _safe_resolve(Path(root))
-                root_norm = os.path.normcase(root_res.rstrip("\\/"))
+            while stack and not cancelled:
+                cur_dir, rel_folder = stack.pop()
+                cur_norm = os.path.normcase(cur_dir.rstrip("\\/"))
+                if cur_norm in visited_dirs:
+                    continue
+                visited_dirs.add(cur_norm)
+
                 if skip_resolved_norm and any(
-                    root_norm == s_norm or root_norm.startswith(s_norm + os.sep)
+                    cur_norm == s_norm or cur_norm.startswith(s_norm + os.sep)
                     for s_norm in skip_resolved_norm
                 ):
-                    self._append_profile(f"scan_library: skipping_dir_by_list={root_res}")
-                    dirs[:] = []
-                    _mark_subtree_known(root_res)
+                    self._append_profile(f"scan_library: skipping_dir_by_list={cur_dir}")
+                    _mark_subtree_known(cur_dir)
                     continue
-                # Optionally skip directories that contain too many files
-                if max_files_per_dir is not None:
-                    txt_count = sum(1 for f in files if f.lower().endswith('.txt'))
-                    if txt_count > max_files_per_dir:
-                        self._append_profile(f"scan_library: skipping_dir_by_size={root_res} files={txt_count}")
-                        dirs[:] = []
-                        _mark_subtree_known(root_res)
-                        continue
-                for fname in files:
+
+                subdirs: list[tuple[str, str]] = []
+                txt_entries: list[tuple[str, float, bool]] = []
+                sidecar_mtimes: dict[str, float] = {}
+                try:
+                    with os.scandir(cur_dir) as it:
+                        for dir_entry in it:
+                            try:
+                                if dir_entry.is_dir(follow_symlinks=True):
+                                    sub_abs = (
+                                        _safe_resolve(Path(dir_entry.path))
+                                        if dir_entry.is_symlink()
+                                        else os.path.join(cur_dir, dir_entry.name)
+                                    )
+                                    sub_rel = os.path.join(rel_folder, dir_entry.name) if rel_folder else dir_entry.name
+                                    subdirs.append((sub_abs, sub_rel))
+                                    continue
+                                lower_name = dir_entry.name.lower()
+                                if lower_name.endswith(".txt"):
+                                    is_sym = dir_entry.is_symlink()
+                                    st_mtime = dir_entry.stat(follow_symlinks=True).st_mtime
+                                    txt_entries.append((dir_entry.name, st_mtime, is_sym))
+                                elif lower_name.endswith(".wcm.json"):
+                                    sidecar_mtimes[lower_name] = dir_entry.stat(follow_symlinks=True).st_mtime
+                            except OSError:
+                                log.debug("Failed to inspect directory entry: %s", dir_entry.path, exc_info=True)
+                                continue
+                except OSError as error:
+                    failed_dirs.append(Path(error.filename) if error.filename else Path(cur_dir))
+                    log.warning("Library scan skipped inaccessible path: %s", error.filename or cur_dir)
+                    continue
+
+                if max_files_per_dir is not None and len(txt_entries) > max_files_per_dir:
+                    self._append_profile(f"scan_library: skipping_dir_by_size={cur_dir} files={len(txt_entries)}")
+                    _mark_subtree_known(cur_dir)
+                    continue
+
+                # 既存の os.walk に近い順序で探索する
+                for sub_abs, sub_rel in reversed(subdirs):
+                    stack.append((sub_abs, sub_rel))
+
+                thumb_dir = os.path.join(thumb_root_str, rel_folder) if rel_folder else thumb_root_str
+                for fname, file_mtime, is_sym in txt_entries:
                     if cancelled:
                         break
-                    if not fname.lower().endswith(".txt"):
-                        continue
                     index += 1
-                    txt_path = Path(root) / fname
-                    # 【WinError 6 対策】_safe_resolve でラップ
-                    abs_path = _safe_resolve(txt_path)
+                    abs_path = (
+                        _safe_resolve(Path(cur_dir) / fname)
+                        if is_sym
+                        else os.path.join(cur_dir, fname)
+                    )
                     known_paths.add(abs_path)
                     row = current_rows.get(abs_path)
-                    sidecar_path = sidecar_metadata_path(txt_path)
-                    rel_path_for_thumb = txt_path.relative_to(library_root)
-                    thumb_path = self.resolve_thumbnail_path_fast(thumbnail_root, rel_path_for_thumb, thumb_index)
-                    try:
-                        file_mtime = txt_path.stat().st_mtime
-                    except Exception:
-                        log.debug("Failed to stat txt file: %s", txt_path, exc_info=True)
-                        file_mtime = 0.0
-                    try:
-                        sidecar_mtime = sidecar_path.stat().st_mtime if sidecar_path.exists() else 0.0
-                    except Exception:
-                        log.debug("Failed to stat sidecar: %s", sidecar_path, exc_info=True)
-                        sidecar_mtime = 0.0
-                    try:
-                        thumb_mtime = thumb_path.stat().st_mtime if thumb_path else 0.0
-                    except Exception:
-                        log.debug("Failed to stat thumbnail: %s", thumb_path, exc_info=True)
-                        thumb_mtime = 0.0
+                    sidecar_mtime = sidecar_mtimes.get(f"{fname.lower()}.wcm.json", 0.0)
+                    stem = fname[:-4]
+                    thumb_path, thumb_mtime = self._resolve_thumbnail_with_mtime(
+                        thumb_dir, stem, thumb_mtime_index
+                    )
 
                     unchanged = (
                         row
@@ -657,12 +702,12 @@ class WildcardRepository:
                     if unchanged:
                         scanned += 1
                         if progress:
-                            if progress(index, 0, txt_path.name) is False:
+                            if progress(index, 0, fname) is False:
                                 cancelled = True
-                                dirs[:] = []
                                 break
                         continue
 
+                    txt_path = Path(abs_path)
                     file_start = time.perf_counter()
                     try:
                         entry = self._build_entry(settings, txt_path, thumb_path)
@@ -676,9 +721,8 @@ class WildcardRepository:
                     if file_elapsed > 0.05:
                         self._append_profile(f"slow_file: {txt_path} build_upsert_time={file_elapsed:.3f}s")
                     if progress:
-                        if progress(index, 0, txt_path.name) is False:
+                        if progress(index, 0, fname) is False:
                             cancelled = True
-                            dirs[:] = []
                             break
 
             walk_elapsed = time.perf_counter() - walk_start
@@ -704,7 +748,12 @@ class WildcardRepository:
             rows = con.execute(
                 "SELECT * FROM entries WHERE rowid IN (SELECT MAX(rowid) FROM entries GROUP BY rel_path) ORDER BY rel_path COLLATE NOCASE"
             ).fetchall()
-        entries = [self._row_to_entry(row, settings) for row in rows]
+        resolved_lib_root = _safe_resolve(Path(settings.library_root)) if settings is not None else None
+        thumb_root_str = str(Path(settings.thumbnail_root)) if settings is not None else None
+        entries = [
+            self._row_to_entry(row, settings, resolved_lib_root=resolved_lib_root, thumb_root_str=thumb_root_str)
+            for row in rows
+        ]
         elapsed = time.perf_counter() - start
         try:
             self._append_profile(f"load_entries: count={len(entries)} elapsed={elapsed:.3f}s")
@@ -726,7 +775,12 @@ class WildcardRepository:
                 ORDER BY rel_path COLLATE NOCASE
                 """
             ).fetchall()
-        entries = [self._row_to_entry_summary(row, settings) for row in rows]
+        resolved_lib_root = _safe_resolve(Path(settings.library_root)) if settings is not None else None
+        thumb_root_str = str(Path(settings.thumbnail_root)) if settings is not None else None
+        entries = [
+            self._row_to_entry_summary(row, settings, resolved_lib_root=resolved_lib_root, thumb_root_str=thumb_root_str)
+            for row in rows
+        ]
         elapsed = time.perf_counter() - start
         try:
             self._append_profile(f"load_entries_summary: count={len(entries)} elapsed={elapsed:.3f}s")
@@ -1555,16 +1609,37 @@ class WildcardRepository:
         rel = Path(rel_path)
         return str(Path(settings.thumbnail_root) / rel.parent / Path(stored_path).name)
 
-    def _row_to_entry(self, row: sqlite3.Row, settings: AppSettings | None = None) -> WildcardEntry:
+    def _row_to_entry(
+        self,
+        row: sqlite3.Row,
+        settings: AppSettings | None = None,
+        *,
+        resolved_lib_root: str | None = None,
+        thumb_root_str: str | None = None,
+    ) -> WildcardEntry:
         abs_path = row["abs_path"]
         thumbnail_path = row["thumbnail_path"]
+        rel_path = row["rel_path"]
         if settings is not None:
-            abs_path = self._portable_abs_path(settings, row["rel_path"], abs_path)
-            thumbnail_path = self._portable_thumbnail_path(settings, row["rel_path"], thumbnail_path)
+            if resolved_lib_root is not None:
+                abs_path = os.path.normpath(os.path.join(resolved_lib_root, rel_path))
+            else:
+                abs_path = self._portable_abs_path(settings, rel_path, abs_path)
+            if thumbnail_path:
+                if thumb_root_str is not None:
+                    rel_dir = os.path.dirname(rel_path)
+                    thumb_name = os.path.basename(thumbnail_path)
+                    thumbnail_path = (
+                        os.path.normpath(os.path.join(thumb_root_str, rel_dir, thumb_name))
+                        if rel_dir
+                        else os.path.normpath(os.path.join(thumb_root_str, thumb_name))
+                    )
+                else:
+                    thumbnail_path = self._portable_thumbnail_path(settings, rel_path, thumbnail_path)
         keys = row.keys()
         is_fav = bool(row["is_favorite"]) if "is_favorite" in keys else False
         return WildcardEntry(
-            rel_path=row["rel_path"],
+            rel_path=rel_path,
             abs_path=abs_path,
             folder=row["folder"],
             name=row["name"],
@@ -1580,12 +1655,33 @@ class WildcardRepository:
             search_text=row["search_text"] or "",
         )
 
-    def _row_to_entry_summary(self, row: sqlite3.Row, settings: AppSettings | None = None) -> WildcardEntry:
+    def _row_to_entry_summary(
+        self,
+        row: sqlite3.Row,
+        settings: AppSettings | None = None,
+        *,
+        resolved_lib_root: str | None = None,
+        thumb_root_str: str | None = None,
+    ) -> WildcardEntry:
         abs_path = row["abs_path"]
         thumbnail_path = row["thumbnail_path"]
+        rel_path = row["rel_path"]
         if settings is not None:
-            abs_path = self._portable_abs_path(settings, row["rel_path"], abs_path)
-            thumbnail_path = self._portable_thumbnail_path(settings, row["rel_path"], thumbnail_path)
+            if resolved_lib_root is not None:
+                abs_path = os.path.normpath(os.path.join(resolved_lib_root, rel_path))
+            else:
+                abs_path = self._portable_abs_path(settings, rel_path, abs_path)
+            if thumbnail_path:
+                if thumb_root_str is not None:
+                    rel_dir = os.path.dirname(rel_path)
+                    thumb_name = os.path.basename(thumbnail_path)
+                    thumbnail_path = (
+                        os.path.normpath(os.path.join(thumb_root_str, rel_dir, thumb_name))
+                        if rel_dir
+                        else os.path.normpath(os.path.join(thumb_root_str, thumb_name))
+                    )
+                else:
+                    thumbnail_path = self._portable_thumbnail_path(settings, rel_path, thumbnail_path)
         keys = row.keys()
         is_fav = bool(row["is_favorite"]) if "is_favorite" in keys else False
         return WildcardEntry(

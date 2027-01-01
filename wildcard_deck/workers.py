@@ -7,6 +7,7 @@ import copy as _copy
 import io
 import json
 import logging
+import os
 import random
 import re
 import uuid
@@ -421,34 +422,80 @@ class UnmadeWildcardScanWorker(QObject):
                 self.finished.emit([])
                 return
 
+            preview_exts = (
+                ".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp",
+                ".png", ".jpg", ".jpeg", ".webp",
+            )
             results = []
-            for safetensors in lora_root.rglob("*.safetensors"):
-                if self._cancelled:
-                    break
-                stem = safetensors.stem
-                if self._is_already_made(stem):
+            stack = [str(lora_root)]
+            while stack and not self._cancelled:
+                cur_dir = stack.pop()
+                subdirs: list[str] = []
+                files_lower: dict[str, str] = {}
+                safetensors_entries: list[tuple[str, str, float, float]] = []
+                try:
+                    with os.scandir(cur_dir) as it:
+                        for dir_entry in it:
+                            try:
+                                if dir_entry.is_dir(follow_symlinks=False):
+                                    subdirs.append(dir_entry.path)
+                                    continue
+                                lname = dir_entry.name.lower()
+                                files_lower[lname] = dir_entry.path
+                                if lname.endswith(".safetensors"):
+                                    st = dir_entry.stat(follow_symlinks=False)
+                                    safetensors_entries.append(
+                                        (dir_entry.name[:-12], dir_entry.path, st.st_ctime, st.st_mtime)
+                                    )
+                            except OSError:
+                                continue
+                except OSError:
                     continue
 
-                preview = self._find_lora_preview(safetensors.parent, stem)
-                cm_data = self._load_sidecar_json(safetensors.parent / f"{stem}.cm-info.json")
-                civitai_data = {} if cm_data else self._load_sidecar_json(safetensors.parent / f"{stem}.civitai.info")
+                stack.extend(reversed(subdirs))
+                folder_name = os.path.basename(cur_dir)
+                for stem, st_path, ctime, mtime in safetensors_entries:
+                    if self._cancelled:
+                        break
+                    if self._is_already_made(stem):
+                        continue
 
-                raw_words = cm_data.get("TrainedWords")
-                if raw_words is None:
-                    raw_words = civitai_data.get("trainedWords")
-                trained_words = [str(w) for w in raw_words if w] if isinstance(raw_words, list) else []
+                    lstem = stem.lower()
+                    preview_path = None
+                    for ext in preview_exts:
+                        cand = files_lower.get(f"{lstem}{ext}")
+                        if cand is not None:
+                            preview_path = cand
+                            break
 
-                model_name = str(cm_data.get("ModelName") or civitai_data.get("model", {}).get("name", "") if isinstance(civitai_data.get("model"), dict) else (cm_data.get("ModelName") or ""))
-                base_model = str(cm_data.get("BaseModel") or civitai_data.get("baseModel") or "Unknown")
+                    cm_path = files_lower.get(f"{lstem}.cm-info.json")
+                    civitai_path = None if cm_path else files_lower.get(f"{lstem}.civitai.info")
+                    cm_data = self._load_sidecar_json(Path(cm_path)) if cm_path else {}
+                    civitai_data = self._load_sidecar_json(Path(civitai_path)) if civitai_path else {}
 
-                results.append({
-                    "path": str(safetensors),
-                    "name": stem,
-                    "preview": str(preview) if preview else None,
-                    "trained_words": trained_words,
-                    "model_name": model_name,
-                    "base_model": base_model,
-                })
+                    raw_words = cm_data.get("TrainedWords")
+                    if raw_words is None:
+                        raw_words = civitai_data.get("trainedWords")
+                    trained_words = [str(w) for w in raw_words if w] if isinstance(raw_words, list) else []
+
+                    civitai_model = civitai_data.get("model")
+                    model_name = str(
+                        cm_data.get("ModelName")
+                        or (civitai_model.get("name", "") if isinstance(civitai_model, dict) else "")
+                    )
+                    base_model = str(cm_data.get("BaseModel") or civitai_data.get("baseModel") or "Unknown")
+
+                    results.append({
+                        "path": st_path,
+                        "name": stem,
+                        "preview": preview_path,
+                        "trained_words": trained_words,
+                        "model_name": model_name,
+                        "base_model": base_model,
+                        "folder": folder_name,
+                        "ctime": ctime,
+                        "mtime": mtime,
+                    })
 
             self.finished.emit(results)
         except Exception as exc:
